@@ -4,6 +4,8 @@
 
 Turn long recordings into captioned clips you can review before exporting. EZProp runs on your Windows PC; the browser is just the interface.
 
+**Built for Politicians, Activists, Marketers, Gamers and more!**
+
 **[Quick start](#quick-start) · [Features](#features) · [Setup guide](docs/setup.md) · [Third-party notices](docs/notices.md)**
 
 ## Quick start
