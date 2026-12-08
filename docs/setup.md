@@ -80,3 +80,13 @@ On first run, **Try a sample** opens a short original two-speaker recording you 
 **Finding or importing sources:** Discover shows curated headlines and selected video channels; it does not search all of Rumble or Twitch. Use **With video links**, **Story leads**, or **All**, and **Load more** for additional matches. In local mode, you can pass a candidate link to the importer. Supported imports include direct MP4 URLs and individual finished videos available without sign-in from [yt-dlp-supported sites](https://github.com/yt-dlp/yt-dlp/blob/master/supportedsites.md). A listed site or link does not guarantee that import will succeed.
 
 See also: [Third-party notices](notices.md).
+
+### Optional short-video research sources
+
+The default public sampler needs no account. To add Twitch Clips, use the optional Twitch entries
+in the local .env (see .env.example) and restart EZProp. Use a Twitch developer app access token
+and numeric broadcaster IDs. Never share your .env file or use a browser login cookie.
+
+For Instagram Reels, Facebook Reels and Rumble, open **Discover > Research coverage and observations**
+to import aggregate counts you have permission to use. This is a manual CSV import, not an automatic
+crawl or an account connection. Leave counts blank when the platform does not provide them.

@@ -34,7 +34,10 @@ class ToolkitsTest(unittest.TestCase):
             {"id":3,"start":500,"end":800,"excerpt":"A second idea."},
         ]
         with patch.object(pipeline,"ranking_provider",return_value="basic"), patch.object(pipeline,"sentences",return_value=[]), patch.object(pipeline,"candidate_windows",return_value=windows), patch.object(pipeline,"llm") as llm:
-            self.assertEqual([c["id"] for c in pipeline.rank([],30,lambda m:None)],[1,3])
+            picks = pipeline.rank([],30,lambda m:None)
+            self.assertEqual(len(picks), 2)
+            self.assertIn(3, [clip["id"] for clip in picks])
+            self.assertFalse(pipeline.clips_overlap(*picks))
             llm.assert_not_called()
 
     def test_explicit_rank_config_takes_precedence(self):

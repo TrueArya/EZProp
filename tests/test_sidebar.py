@@ -75,6 +75,138 @@ class SidebarTest(unittest.TestCase):
             "project": project.name, "clip": "clip-01.mp4",
         }, "query_string": b"download=1" if download else b""}))
 
+    def test_every_sidebar_destination_opens_without_error(self):
+        app=AppTest.from_file(str(APP),default_timeout=12).run()
+        for label,target in (
+            ("Discover","Find Content"),("Add video","Add Source"),("Create video","Create video"),
+            ("Saved videos","Saved"),("Processing queue","Queue"),("Needs review","Waiting"),
+            ("Approved","Approved"),("Rejected","Rejected"),("How it works","How it works"),
+            ("Settings","Settings"),("Home","Home"),
+        ):
+            with self.subTest(page=label):
+                self.click(app,label,sidebar=True)
+                self.assertEqual(app.session_state["page"],target)
+                if target=="Home":
+                    self.assertIn("Open Discover",[element.label for element in app.button])
+                else:
+                    self.assertTrue(app.title)
+                self.assertFalse(app.error)
+
+    def test_research_library_is_off_by_default_and_toggle_persists(self):
+        from research_library import archive_path
+        app = self.app()
+        self.click(app, "Settings", sidebar=True)
+        toggle = app.toggle(key="research_library_enabled")
+        self.assertFalse(toggle.value)
+        self.assertIn("Nothing is uploaded automatically", toggle.proto.help)
+        self.assertTrue(any(item.label == "General" for item in app.expander))
+        toggle.set_value(True).run()
+        self.assertTrue(read_json(self.settings)["research_library_enabled"])
+        self.click(app, "Discover", sidebar=True)
+        app.radio(key="discover-browse").set_value("Research library").run()
+        self.assertTrue(app.button(key="research-bundle-import").disabled)
+        self.assertFalse(app.exception)
+        self.click(app, "Settings", sidebar=True)
+        app.toggle(key="research_library_enabled").set_value(False).run()
+        self.assertFalse(read_json(self.settings)["research_library_enabled"])
+        self.click(app, "Discover", sidebar=True)
+        app.radio(key="discover-browse").set_value("Research library").run()
+        self.assertTrue(any("Research library is off" in item.value for item in app.info))
+        self.assertFalse(archive_path().exists())
+
+    def test_home_shortcuts_only_appear_for_work_that_exists(self):
+        app = self.app()
+        self.assertNotIn("home-review-clips", [button.key for button in app.button])
+        self.assertNotIn("home-processing-queue", [button.key for button in app.button])
+        project = self.source("a")
+        enqueue("local", "render", "Queued test", {}, project=project.name)
+        app.run()
+        self.assertEqual(app.button(key="home-review-clips").label, "Review clips")
+        app.button(key="home-processing-queue").click().run()
+        self.assertEqual(app.session_state["page"], "Queue")
+        self.assertFalse(app.exception)
+
+    def test_review_filter_shows_only_selected_source_and_preserves_decisions(self):
+        first = self.source("a")
+        second = self.source("b")
+        app = self.app()
+        self.click(app, "Needs review", sidebar=True)
+        app.selectbox(key="clip-source-filter-Waiting").set_value(first.name).run()
+        rendered = "\n".join(element.proto.body for element in app.get("html"))
+        self.assertIn("Example a", rendered)
+        self.assertNotIn("Example b", rendered)
+        self.click(app, "Approve")
+        self.assertEqual(review_decision(read_review(first)["clips"]["1"]), "Approved")
+        self.assertFalse(read_review(second)["clips"])
+
+    def test_finished_queue_job_can_open_source_review_directly(self):
+        project = self.source("a")
+        finished = enqueue("local", "render", "Finished test", {}, project=project.name)
+        with database() as db:
+            db.execute("UPDATE jobs SET state='complete' WHERE id=?", (finished,))
+        app = self.app()
+        self.click(app, "Processing queue", sidebar=True)
+        app.button(key=f"job-review-{finished}").click().run()
+        self.assertEqual(app.session_state["page"], "Waiting")
+        self.assertEqual(app.session_state["waiting_source"], project.name)
+        self.assertFalse(app.exception)
+
+    def test_how_it_works_sidebar_guide_links_to_picker_settings(self):
+        app = self.app()
+        self.click(app, "How it works", sidebar=True)
+        self.assertIn("How it works", [element.value for element in app.title])
+        self.assertIn("What makes it useful", [element.value for element in app.subheader])
+        self.assertTrue(any(x.label == "How picker learning works" for x in app.expander))
+        guide = "\n".join(element.value for element in app.markdown)
+        self.assertIn("at least 24 usable samples", guide)
+        self.assertIn("at least 12 eligible decisions", guide)
+        self.click(app, "Open picker settings")
+        self.assertTrue(any(x.label == "Learn from public research and my reviews" for x in app.toggle))
+
+    def test_discover_research_shows_authorized_observations_and_clears_them(self):
+        from clip_research import import_path
+        with patch.dict(os.environ, {"EZPROP_SHORTS_RESEARCH": "1"}):
+            path = import_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            write_json(path, [{"platform": "Facebook Reels", "id": "Facebook Reels:post1",
+                               "published": int(time.time()) - 60, "views": 0}])
+            app = self.app()
+            self.click(app, "Discover", sidebar=True)
+            self.assertTrue(any(x.label == "Research coverage and observations" for x in app.expander))
+            self.assertTrue(any("Facebook Reels: 1 with views" in x.value for x in app.caption))
+            self.click(app, "Clear imported observations")
+            self.assertEqual(read_json(path), [])
+
+    def test_picker_learning_toggle_saves_locally(self):
+        app = self.app()
+        self.click(app, "Settings", sidebar=True)
+        toggle = next(x for x in app.toggle if x.label == "Learn from public research and my reviews")
+        self.assertTrue(toggle.value)
+        toggle.set_value(False).run()
+        self.assertFalse(app.exception)
+        self.assertIs(read_json(self.settings)["picker_learning"], False)
+
+    def test_batch_export_from_approved_skips_unapproved_clips(self):
+        from pipeline import ExportSettings, render_marker
+        from publishing import save_review
+
+        project = self.source("c", 2)
+        for clip_id in (1, 2):
+            write_json(clip_file(project, clip_id).with_suffix(".render.json"), render_marker(ExportSettings()))
+        save_review(project, 1, "Approved", "Example approved copy", title="Title")
+        write_json(self.settings, {"export_folder": str(self.root)})
+        app = self.app()
+        self.click(app, "Approved", sidebar=True)
+        self.click(app, "Export batch")
+        options = next(x for x in app.multiselect if x.label == "Approved clips")
+        self.assertEqual(len(options.options), 1)
+        options.set_value([f"{project.name}-1"]).run()
+        next(x for x in app.checkbox if x.label == "Include separate SRT captions").set_value(False).run()
+        self.click(app, "Save batch")
+        batch, = self.root.glob("EZProp approved *")
+        self.assertEqual(len(list(batch.glob("*.mp4"))), 1)
+        self.assertIn("Example approved copy", (batch / "Post copy.txt").read_text(encoding="utf-8"))
+
     def test_social_fields_save_and_reopen_without_replacing_caption(self):
         project = self.source("b")
         picks = read_json(project / "picks.json")
@@ -261,8 +393,9 @@ class SidebarTest(unittest.TestCase):
         app = self.app()
         self.assertFalse(app.exception)
         self.assertEqual([item.label for item in app.sidebar.button], [
-            "Home", "Discover", "Add video", "Saved videos", "Processing queue", "Needs review", "Approved", "Rejected",
-            "Settings",
+            "Home", "Discover", "Add video", *(["Create video"] if os.name == "nt" else []),
+            "Saved videos", "Processing queue", "Needs review", "Approved", "Rejected",
+            "How it works", "Settings",
         ])
         self.assertTrue(any("Test article" in item.proto.body for item in app.get("html")))
         self.click(app, "Discover", sidebar=True)
@@ -505,6 +638,36 @@ class SidebarTest(unittest.TestCase):
         for project in (first, second):
             self.assertEqual((project / "source.mp4").read_bytes(), b"Original recording")
             self.assertEqual(clip_file(project, 1).read_bytes(), b"Rendered clip")
+
+    @unittest.skipUnless(os.name == "nt", "File-save UI is Windows-only")
+    def test_manual_export_and_safe_zone_do_not_bake_guides_or_repeat_render(self):
+        project = self.source("a")
+        save_review(project, 1, "Approved", "Approved")
+        def encode(_project, _clip, work, *_args, **_kwargs):
+            (work / "clip.mp4").write_bytes(b"Preview")
+        with patch("clip_export.prepare_export", side_effect=encode) as render:
+            app = self.app()
+            self.click(app, "Approved", sidebar=True)
+            self.click(app, "Export MP4")
+            select = lambda label: next(w for w in app.selectbox if w.label == label)
+            select("Framing").select("Screen over presenter").run()
+            self.assertFalse(app.exception)
+            select("Captions").select("None").run()
+            select("Aspect ratio").select("Landscape (16:9)").run()
+            self.click(app, "Generate preview")
+            self.assertEqual(render.call_count, 1)
+            self.assertEqual(render.call_args.args[5], "Screen over presenter")
+            self.assertEqual(render.call_args.kwargs["panels"][0].zoom, 100)
+            select("Preview guides").select("Social overlays").run()
+            self.assertFalse(app.exception)
+            styles = "\n".join(item.proto.body for item in app.get("html"))
+            self.assertIn("aspect-ratio:16/9", styles)
+            self.assertIn("inset:8% 10% 15% 8%", styles)
+            self.assertEqual(render.call_count, 1)
+            next(w for w in app.slider if w.label == "Zoom (%)").set_value(130).run()
+            self.click(app, "Generate preview")
+            self.assertEqual(render.call_count, 2)
+            self.assertEqual(render.call_args.kwargs["panels"][0].zoom, 130)
 
     def test_cleanup_moves_ten_oldest_across_sources_only_above_fifty(self):
         first, second = self.source("a", 26), self.source("b", 25)

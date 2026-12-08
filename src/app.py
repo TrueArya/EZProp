@@ -13,19 +13,27 @@ from pathlib import Path
 
 import streamlit as st
 
-from clip_export import ASPECT_RATIOS, CAPTION_MODES, choose_folder, export_stem, prepare_export, save_export
+from clip_export import (
+    ASPECT_RATIOS, CAPTION_MODES, SAFE_ZONES, choose_folder, export_stem, prepare_export,
+    safe_insets, save_approved_batch, save_export,
+)
+from manual_layout import MANUAL_FRAMINGS, Panel, default_panels
+from subtitle_edits import revision as subtitle_revision
 from feeds import (
     ArchiveIndex, DiscoveryMetrics, FEEDS, HISTORY_FOCUSES, RIGHT_LEANING_ARCHIVES, TOPICS, VIDEO_ARCHIVES,
     collect_feeds, collect_followed_feeds, collect_video_catalog, followed_articles, group_stories,
     rank_stories, snapshot_details, snapshot_selection, with_video_metrics,
 )
-from clip_research import report as clip_research_report
+from clip_research import (
+    EXTRA_PLATFORMS, IMPORT_LIMIT, import_path as research_import_path, parse_observations,
+    report as clip_research_report, twitch_config,
+)
 from discovery_publishers import (
     Publisher, deep_discover_publishers, discover_publishers, load_publishers, themed_discover_publishers,
     PublisherDirectory, ranked_publishers, update_publishers,
 )
 from pipeline import (
-    FPS, IDEOLOGIES, RESOLUTIONS, ClipSettings, ExportSettings, active_speaker_color, clip_file,
+    FPS, IDEOLOGIES, RESOLUTIONS, SOURCE_FRAMINGS, ClipSettings, ExportSettings, active_speaker_color, clip_file,
     project_settings, read_json, render_is_current, write_json,
 )
 from movie_discovery import CUSTOM as CUSTOM_MOVIE_TOPIC, FEATURED_GENRES, discover_movie_clips, mixed_movie_clips
@@ -50,6 +58,8 @@ PAGES = {
     "Saved": ("saved", "Saved videos"), "Queue": ("queue", "Processing queue"), "Review": ("review", "Review clips"),
     "Waiting": ("waiting", "Needs review"), "Approved": ("approved", "Approved clips"),
     "Rejected": ("rejected", "Rejected clips"), "Settings": ("settings", "Settings"),
+    "How it works": ("how-it-works", "How it works"),
+    "Create video": ("create-video", "Create video"),
 }
 JOB_STEPS = {"Importing": "Import", "Transcribing": "Transcribe", "Finding moments": "Find moments", "Rendering": "Render"}
 VOLUME_CONTROL = """<label class="preview-volume"><input class="ez-range" type="range" min="0" max="100" value="100"
@@ -263,23 +273,23 @@ def source_library(projects):
             picks = saved_picks(project)
             decisions = clip_decisions(project, picks)
             with st.container(key=f"card-source-{project.name}", border=True):
-                poster, title, review, details, remove = st.columns([0.62, 4.4, 1.5, 1.5, 1.55], gap="medium", vertical_alignment="center")
-                with poster:
-                    source_poster(project, metadata, decisions)
-                with title:
-                    source_summary(metadata, picks, decisions)
-                review.button("Review clips", key=f"review-{project.name}", width="stretch",
+                with st.container(horizontal=True, wrap=True, vertical_alignment="center"):
+                    with st.container(width=66):
+                        source_poster(project, metadata, decisions)
+                    with st.container(width="stretch"):
+                        source_summary(metadata, picks, decisions)
+                with st.container(horizontal=True, wrap=True, vertical_alignment="center"):
+                    st.button("Review clips", key=f"review-{project.name}", type="primary",
                               on_click=open_source_clips, args=(project.name,))
-                details.button(
-                    "Video details", key=f"open-{project.name}",
-                    width="stretch", on_click=open_source, args=(project.name,),
-                )
-                if remove.button("Move to Trash", key=f"delete-{project.name}", type="tertiary",
-                                 icon=":material/delete:", width="stretch"):
-                    confirm_source_deletion(project.name)
+                    st.button("Video details", key=f"open-{project.name}",
+                              on_click=open_source, args=(project.name,))
+                    if st.button("Move to Trash", key=f"delete-{project.name}", type="tertiary",
+                                 icon=":material/delete:"):
+                        confirm_source_deletion(project.name)
 
 
 def set_page(page):
+    st.session_state.pop("settings_open_picker", None)
     st.session_state["page"] = page
     st.session_state.pop("waiting_source", None)
 
@@ -772,16 +782,56 @@ def clip_research_status():
     summary = clip_research_report(local_cache(), time.time())
     counts = ", ".join(f"{platform}: {count}" for platform, count in sorted(summary["platforms"].items()))
     note = f"Clip research: {summary['total']}/{summary['target']} public posts in the last 12 hours."
-    st.caption(note + (f" {counts}." if counts else " The first scan is still pending."))
+    with st.expander("Research coverage and observations"):
+        st.caption(note + (f" {counts}." if counts else " The first scan is still pending."))
+        st.caption("Views show reach, not approval. A blank metric means unavailable, not zero.")
+        if not twitch_config():
+            st.caption("Automatic Twitch Clips sampling is not configured. See the README for optional setup.")
+        elif "Twitch Clips" not in summary["platforms"]:
+            st.caption("No recent Twitch Clips samples. If this persists, check the app token and broadcaster IDs.")
+        for platform, fields in sorted(summary["metrics"].items()):
+            metrics = ", ".join(f"{n} with {key}" for key, n in fields.items() if n)
+            st.caption(f"{platform}: {metrics or 'duration only'}")
+        if summary["imported"]:
+            counts = ", ".join(f"{name}: {count}" for name, count in sorted(summary["imported"].items()))
+            st.caption(f"Imported observations (separate from the automatic quota): {counts}.")
+        st.caption("Import only public observations or creator metrics you're authorized to use. No post text, footage, or credentials.")
+        st.caption("Platforms: " + ", ".join(EXTRA_PLATFORMS) + ". Timestamps need a timezone, such as 2026-12-08T12:00:00Z.")
+        st.code("platform,id,publisher,published_at,duration_seconds,views,likes,dislikes,comments", language=None)
+        upload = st.file_uploader("Local observation CSV", type=["csv"], key="research_observations")
+        if st.button("Replace imported observations", disabled=upload is None):
+            try:
+                if upload.size > IMPORT_LIMIT:
+                    raise ValueError("Use a CSV under 250 KB.")
+                rows = parse_observations(upload.getvalue(), int(time.time()))
+                path = research_import_path()
+                path.parent.mkdir(parents=True, exist_ok=True)
+                write_json(path, rows)
+            except (OSError, ValueError) as exc:
+                st.error(str(exc) if isinstance(exc, ValueError) else "Could not save local observations.")
+            else:
+                st.success(f"Saved {len(rows)} unique observations locally. Coverage updates shortly.")
+        if research_import_path().is_file() and st.button("Clear imported observations"):
+            try:
+                write_json(research_import_path(), [])
+            except OSError:
+                st.error("Could not clear local observations.")
+            else:
+                st.success("Imported observations cleared.")
 
 
 def find_content_panel():
     head = page_head("Discover")
-    clip_research_status()
+    st.caption("Browse a source, then choose Use this video to open it in Add video.")
     is_local = local_mode()
-    views = ("Public feeds", "Video archives", "Movie clips") + (("Publishers",) if is_local else ())
+    views = ("Public feeds", "Video archives", "Movie clips") + (("Publishers", "Research library") if is_local else ())
     browse = st.radio("Browse", views, horizontal=True,
                       label_visibility="collapsed", key="discover-browse")
+    if browse == "Research library":
+        from research_library_panel import library_panel
+        library_panel(DATA, lambda: set_page("Settings"))
+        return
+    clip_research_status()
     if browse == "Movie clips":
         movie_clips_panel()
         return
@@ -806,12 +856,13 @@ def find_content_panel():
     if browse == "Video archives":
         archives_panel(followed)
         return
+    query = st.text_input("Search stories", placeholder="Search headlines or publishers").casefold().split()
+    with st.expander("Story filters and sorting"):
+        topic = st.selectbox("Topic", ("All topics", *TOPICS))
+        publisher_slot = st.empty()
+        sort_order = st.selectbox("Sort order", ("Top stories", "Newest", "Most viewed"), key="feed-sort")
+        view = st.radio("Show", ("With video links", "Story leads", "All"), horizontal=True, key="find-content-show")
     featured_movie_shelf()
-    search, topics, sources, sort = st.columns([2, 1, 1, 1])
-    query = search.text_input("Search stories", placeholder="Search headlines or publishers").casefold().split()
-    topic = topics.selectbox("Topic", ("All topics", *TOPICS))
-    publisher_slot = sources.empty()
-    sort_order = sort.selectbox("Sort order", ("Top stories", "Newest", "Most viewed"), key="feed-sort")
     waiting = skeleton(6)
     stories, unavailable = fetch(feed_snapshot, local_mode(), followed)
     waiting.empty()
@@ -822,10 +873,12 @@ def find_content_panel():
         "Publisher", ("All publishers", "Right-leaning / libertarian", *publishers),
         help="The grouping describes publishers, not the viewpoint of every video.",
     )
-    view = st.radio(
-        "Show", ("With video links", "Story leads", "All"), horizontal=True, key="find-content-show",
-        label_visibility="collapsed",
-    )
+    filters_summary = [view, sort_order]
+    if topic != "All topics":
+        filters_summary.append(topic)
+    if publisher != "All publishers":
+        filters_summary.append(publisher)
+    st.caption(" · ".join(filters_summary))
     if unavailable:
         st.caption("Feeds currently unavailable: " + ", ".join(unavailable))
     right_leaning = {"Fox News", "Sky News Australia", "ReasonTV"}
@@ -903,6 +956,25 @@ def home_panel(projects):
                                       on_click=open_story_source, args=("", "Sample"))
         st.html('<img class="hero-art" src="/studio/hero.svg" alt="">')
 
+    waiting = st.session_state.get("waiting_clip_count", 0)
+    active_count = len(st.session_state.get("active_jobs", ()))
+    if waiting or active_count:
+        with st.container(key="continue-work", border=True, horizontal=True,
+                          vertical_alignment="center", horizontal_alignment="distribute", wrap=True):
+            with st.container(width="content"):
+                st.subheader("Continue where you left off", anchor=False)
+                pending = []
+                if waiting:
+                    pending.append(f"{waiting} {'clip' if waiting == 1 else 'clips'} to review")
+                if active_count:
+                    pending.append(f"{active_count} {'job' if active_count == 1 else 'jobs'} in the queue")
+                st.caption(" · ".join(pending))
+            if waiting:
+                st.button("Review clips", key="home-review-clips", type="primary",
+                          on_click=set_page, args=("Waiting",))
+            if active_count:
+                st.button("Open processing queue", key="home-processing-queue",
+                          on_click=set_page, args=("Queue",))
     if projects:
         recent_videos(projects)
     home_feeds()
@@ -995,10 +1067,12 @@ def home_feeds():
                                       icon=":material/content_cut:", on_click=open_story_source, args=(story.recording, "Link"))
 
 
-def source_settings(defaults):
+def source_settings(defaults, *, preset_revision=None):
     clips = ClipSettings(**defaults.get("clips", {}))
     export = ExportSettings.from_saved(defaults.get("export", {}))
     draft = st.session_state.get("source_settings_version", 0)
+    if preset_revision is not None:
+        draft = f"add-{draft}-{preset_revision}"
     left, right = st.columns([2.4, 1], gap="large")
     with left:
         st.markdown("#### Clips")
@@ -1025,7 +1099,7 @@ def source_settings(defaults):
             "Resolution", list(RESOLUTIONS), index=list(RESOLUTIONS).index(export.resolution),
             key=f"resolution-{draft}",
         )
-        framings = ["Auto speaker tracking", "Center crop", "Fit full source"]
+        framings = SOURCE_FRAMINGS
         framing = crop.selectbox(
             "Framing", framings, index=framings.index(export.framing),
             key=f"framing-{draft}",
@@ -1082,11 +1156,11 @@ def source_settings(defaults):
         else:
             st.caption("Captions are off.")
 
-    st.markdown("#### Publishing")
     destinations = st.multiselect(
         "Destinations", list(DESTINATIONS),
         default=defaults.get("destinations", []), format_func=DESTINATIONS.get,
-        key=f"destinations-default-{draft}", placeholder="Choose channels for approved clips",
+        key=f"destinations-default-{draft}", placeholder="No destinations selected",
+        help="Not needed to generate, review, or export clips. Selecting destinations does not post.",
     )
     margin = (export.bottom_margin if bottom_margin == round(export.bottom_margin / 12.8)
               else round(bottom_margin * 12.8))
@@ -1171,11 +1245,14 @@ def jobs_panel():
     active = active_job_ids(jobs)
     if active != st.session_state.get("active_jobs", active):
         st.rerun()  # The sidebar counts changed too.
-    # Work that finished while you were here stays, so its clips are one click away.
-    if finished := st.session_state.get("watched_jobs", set()) - {job["id"] for job in jobs}:
-        jobs[len(active):len(active)] = [job for job in list_jobs(account) if job["id"] in finished]
+    st.caption(f"{len(active)} {'job' if len(active) == 1 else 'jobs'} in progress or queued. "
+               "When clips are ready, they go to Needs review.")
     if not jobs:
-        empty_state("Nothing is processing", "Videos you add will show their progress here.")
+        if show_completed:
+            empty_state("No jobs yet", "Add a video to start generating clips.")
+            st.button("Add video", key="queue-add-video", type="primary", on_click=open_upload)
+        else:
+            empty_state("Nothing is processing", "Turn on Show completed jobs to see previous runs.")
         return
     if active:
         st.caption("Processing continues if you close this tab.")
@@ -1204,8 +1281,10 @@ def jobs_panel():
                         + (f'<p class="job-times">{escape(times)}</p>' if times else ""))
             if ready and st.button("Video details", key=f"job-source-{job['id']}",
                                    type="primary" if job["state"] == "complete" else "secondary"):
-                st.session_state.get("watched_jobs", set()).discard(job["id"])
                 open_source(job["project"])
+                st.rerun()
+            if ready and job["state"] == "complete" and st.button(
+                    "Review this video", key=f"job-review-{job['id']}", on_click=open_source_clips, args=(job["project"],)):
                 st.rerun()
             if job["state"] == "failed" and st.button("Retry job", key=f"retry-{job['id']}", type="primary",
                                                       icon=":material/replay:"):
@@ -1281,6 +1360,79 @@ def video_search_panel():
                 st.link_button("Watch", video["url"], type="tertiary", icon=":material/play_circle:")
 
 
+def source_preset_controls(defaults):
+    from clip_presets import preset_path, read_presets
+
+    version = st.session_state.get("source_settings_version", 0)
+    state = st.session_state.get("source_preset_draft", {})
+    if state.get("version") != version:
+        state = {"version": version, "revision": 0}
+    presets = {}
+    available = True
+    try:
+        presets = read_presets(preset_path())
+    except ValueError as exc:
+        available = False
+        st.error(str(exc))
+
+    st.markdown("#### Presets")
+    if message := st.session_state.pop("source_preset_notice", None):
+        st.success(message)
+    st.caption("Presets reuse clip, framing, and caption settings. They don't change defaults or publishing destinations.")
+    name, apply, reset = st.columns([2, 1, 1], vertical_alignment="bottom")
+    selected_key = name.selectbox("Saved preset", [None, *sorted(presets)],
+                                  format_func=lambda key: presets[key]["name"] if key else "Choose a preset",
+                                  disabled=not presets, key="saved_source_preset")
+    selected = presets.get(selected_key)
+    use_preset = apply.button("Apply preset", disabled=not selected, width="stretch")
+    reset_settings = reset.button("Use defaults", width="stretch")
+    if use_preset or reset_settings:
+        draft_key = f"destinations-default-add-{version}-{state['revision']}"
+        destinations = list(st.session_state.get(draft_key, defaults.get("destinations", [])))
+        state = {"version": version, "revision": state["revision"] + 1,
+                 "seed": {key: selected[key] for key in ("clips", "export")} if use_preset else {},
+                 "destinations": destinations}
+        st.session_state.source_preset_draft = state
+        st.success(f"Applied {selected['name']} to this video." if use_preset else "Default settings restored for this video.")
+    seed = {**defaults, **state.get("seed", {})}
+    if "destinations" in state:
+        seed["destinations"] = state["destinations"]
+    return seed, state["revision"], selected, available
+
+
+def source_preset_save_controls(settings, selected, available):
+    from clip_presets import change_preset, preset_path
+
+    if not available:
+        return
+    with st.container(border=True):
+        st.caption("Save the settings above as a reusable preset.")
+        name, save_new = st.columns([2, 1], vertical_alignment="bottom")
+        new_name = name.text_input("New preset name", max_chars=40, key="new_source_preset_name")
+        create = save_new.button("Save preset", disabled=not new_name.strip(), width="stretch")
+        replace_preset = delete_preset = False
+        if selected:
+            confirmations, replace_btn, delete_btn = st.columns([2, 1, 1], vertical_alignment="bottom")
+            # If another window changes the item, require confirmation of the new snapshot.
+            revision = hashlib.sha256(repr(selected).encode()).hexdigest()
+            confirm = confirmations.checkbox(f"Allow changes to {selected['name']}",
+                                             key=f"confirm_preset_{revision}")
+            replace_preset = replace_btn.button("Replace preset", disabled=not confirm, width="stretch") and confirm
+            delete_preset = delete_btn.button("Delete preset", disabled=not confirm, width="stretch") and confirm
+        action = "create" if create else "replace" if replace_preset else "delete" if delete_preset else None
+        if action:
+            label = new_name if create else selected["name"]
+            try:
+                change_preset(preset_path(), action, label, settings, expected=selected)
+            except ValueError as exc:
+                st.error(str(exc))
+            else:
+                st.session_state.source_preset_notice = {
+                    "create": "Preset saved.", "replace": "Preset updated.", "delete": "Preset deleted.",
+                }[action]
+                st.rerun()
+
+
 def source_panel(defaults):
     head = page_head("Add video")
     if local_mode():
@@ -1299,16 +1451,27 @@ def source_panel(defaults):
     elif method == "Sample":
         st.caption("A 37-second conversation between two speakers, made for trying EZProp.")
         local_path = str(SAMPLE_VIDEO)
-    if method != "Sample":
-        url = st.text_input(
-            "Link" if method == "Link" else "Original recording link (optional)",
-            placeholder="Paste a video link", key="add_source_url",
-        )
+    if method == "Link":
+        url = st.text_input("Link", placeholder="Paste a video link", key="add_source_url")
+    elif method != "Sample":
+        with st.expander("Original recording link (optional)"):
+            url = st.text_input("Original recording link (optional)",
+                                placeholder="Paste the original link for reference", key="add_source_url",
+                                label_visibility="collapsed")
+    summary = st.empty()
     with st.expander("Clip length, framing and captions", icon=":material/tune:"):
-        settings = source_settings(defaults)
+        if local_mode():
+            seed, revision, selected, available = source_preset_controls(defaults)
+            settings = source_settings(seed, preset_revision=revision)
+            source_preset_save_controls(settings, selected, available)
+        else:
+            settings = source_settings(defaults)
+        save = st.button("Save settings as defaults", type="tertiary")
+    clips, export = settings["clips"], settings["export"]
+    summary.caption(f"This video: up to {clips['count']} clips · {clips['minimum']}–{clips['maximum']} sec "
+                    f"· {export['framing']} · {'Burned-in captions' if export['captions'] else 'No burned-in captions'}")
     with st.container(horizontal=True, vertical_alignment="center"):
         submitted = st.button("Generate clips", type="primary", icon=":material/content_cut:")
-        save = st.button("Save settings as defaults", type="tertiary")
     if not (submitted or save):
         return
     if settings["clips"]["minimum"] >= settings["clips"]["maximum"]:
@@ -1346,8 +1509,70 @@ def export_folder_picker():
     return folder
 
 
+def how_it_works_panel():
+    from picker_learning import MIN_PUBLIC, MIN_REVIEWS
+
+    page_head("How it works")
+    st.markdown("**EZProp turns long videos into short, captioned clips. You choose which ones to keep.**")
+    st.markdown("**Clip a recording:** Discover or Add video → Processing queue → Needs review → Approved → Export.\n\n"
+                "**Start from scratch:** Create video → Add scenes and narration → Preview → Download MP4.")
+    with st.container(key="guide-features", border=True):
+        st.subheader("What makes it useful", anchor=False)
+        st.markdown(
+            "- **Find sources fast.** Discover surfaces news, videos, and movie scenes. Follow publishers to see them on Home.\n"
+            "- **Get picks from across the video.** The picker looks beyond the intro. On your PC, it can learn "
+            "from public clip lengths and the clips you approve or reject.\n"
+            "- **Get clips ready for short-form.** EZProp reframes around the speaker and adds timed subtitles. "
+            "Optional speaker colors help tell two voices apart.\n"
+            "- **Stay in control.** Edit suggested titles, post captions, and hashtags. Export one approved clip "
+            "or save a batch with optional SRTs and post copy on desktop."
+        )
+    with st.expander("How picker learning works", icon=":material/psychology:"):
+        st.markdown(
+            "**Public research** compares clip lengths from public posts without downloading the videos. "
+            f"It needs at least {MIN_PUBLIC} usable samples from several publishers.\n\n"
+            "**Your reviews** help the picker spot which lengths and openings you keep. "
+            f"It needs at least {MIN_REVIEWS} eligible decisions, including three approvals and three rejections.\n\n"
+            "These are hints for new picks, not a prediction of views. Existing clips stay unchanged. "
+            "Feedback stays on your PC and applies to Basic and on-device Ollama."
+        )
+        if local_mode():
+            st.button("Open picker settings", key="guide-picker-settings", on_click=open_picker_settings)
+    st.caption("Default processing runs on your PC. Public discovery uses the internet. Exporting does not post.")
+    st.button("Open Discover", key="guide-discover", on_click=set_page, args=("Find Content",))
+
+
+def open_picker_settings():
+    set_page("Settings")
+    st.session_state["settings_open_picker"] = True
+
+
 def settings_panel(projects, defaults):
+    open_picker = st.session_state.get("settings_open_picker", False)
     page_head("Settings").caption("Changes save automatically", width="content")
+
+    if local_mode():
+        def save_research_library():
+            use_library = st.session_state["research_library_enabled"]
+            update_defaults({"research_library_enabled": use_library})
+            if use_library and shorts_research_active():
+                import sqlite3
+                from research_library import archive_posts
+                from social_suggestions import cache_path, read_cache
+                try:
+                    archive_posts(read_cache(cache_path())["posts"])
+                except (OSError, sqlite3.Error):
+                    logging.warning("Existing public observations could not initialize the research archive.")
+        with st.expander("General", icon=":material/settings:", expanded=not open_picker):
+            st.toggle(
+                "Research library", value=defaults.get("research_library_enabled", False),
+                key="research_library_enabled", on_change=save_research_library,
+                help="Saves up to 180 days of public clip patterns: platform, clip fingerprint, days, rounded "
+                     "length, and if available a view-count band. Lets you use trusted shared research. "
+                     "It never records your searches, private projects, clips, transcripts, reviews, "
+                     "CSV imports, account details, or credentials. Nothing is uploaded automatically. "
+                     "Turning this off pauses archiving and use of shared bundles without deleting saved data.",
+            )
 
     def change_cleanup():
         cleanup = st.session_state["auto_clean_rejected"]
@@ -1360,19 +1585,35 @@ def settings_panel(projects, defaults):
         "export": asdict(ExportSettings.from_saved(defaults.get("export", {}))),
         "destinations": defaults.get("destinations", []),
     }
-    with st.container(key="settings-new-videos", border=True):
-        st.subheader("New videos", anchor=False)
+    with st.expander("Defaults for new videos", icon=":material/tune:", expanded=not open_picker):
         settings = source_settings(defaults)
         if settings["clips"]["minimum"] >= settings["clips"]["maximum"]:
             st.error("Choose a range with different minimum and maximum lengths.")
         elif settings != saved:
             update_defaults(settings)
     if local_mode() and os.name == "nt":
-        with st.container(key="settings-exports", border=True):
-            st.subheader("Exports", anchor=False)
+        with st.expander("Export folder", icon=":material/folder_open:"):
             export_folder_picker()
-    with st.container(key="settings-rejected", border=True):
-        st.subheader("Rejected clips", anchor=False)
+    if local_mode():
+        from picker_learning import profile_for
+        with st.expander("Picker learning", icon=":material/psychology:", expanded=open_picker):
+            st.toggle(
+                "Learn from public research and my reviews",
+                value=defaults.get("picker_learning", True),
+                key="picker_learning",
+                on_change=lambda: update_defaults({"picker_learning": st.session_state["picker_learning"]}),
+            )
+            st.caption("Applies to new Basic and on-device Ollama picks. Hosted rankers don’t receive this feedback. Existing clips stay unchanged.")
+            if st.session_state["picker_learning"]:
+                profile = profile_for(DATA, FPS)
+                public = (f"Typical public length: {profile.public_seconds:g} s."
+                          if profile.public_seconds is not None else "Public length signal is still warming up.")
+                feedback = ("Review preferences are active." if profile.lengths or profile.openings
+                            else "Review signal needs more approvals and rejections.")
+                origin = "shared public samples" if profile.shared_reference else "local public samples"
+                st.caption(f"{profile.public_count} usable {origin}. {public} "
+                           f"{profile.review_count} recent decisions. {feedback}")
+    with st.expander("Rejected clip cleanup", icon=":material/delete:"):
         st.toggle(
             "Automatically move older rejected clips to Trash",
             value=defaults.get("auto_clean_rejected", False),
@@ -1454,6 +1695,40 @@ def reset_export_dialog():
     st.session_state.pop("export_saved_files", None)
 
 
+def export_panels(framing, key):
+    if framing not in MANUAL_FRAMINGS:
+        return None
+    labels = ("Speaker 1 (top)", "Speaker 2 (bottom)") if framing == "Stacked speakers" else (
+        "Screen (top)", "Presenter (bottom)",
+    )
+    st.caption("Each panel uses a fixed crop of the same recording. Generate a preview to check both crops.")
+    panels = []
+    with st.expander("Position both panels", expanded=True):
+        for i, (label, col, default) in enumerate(zip(labels, st.columns(2), default_panels(framing))):
+            with col:
+                st.markdown(f"**{label}**")
+                x = st.slider("Left to right", 0, 100, default.x, key=f"{key}-{i}-x")
+                y = st.slider("Top to bottom", 0, 100, default.y, key=f"{key}-{i}-y")
+                zoom = st.slider("Zoom (%)", 100, 300, default.zoom, step=5, key=f"{key}-{i}-zoom")
+                panels.append(Panel(x=x, y=y, zoom=zoom))
+    return tuple(panels)
+
+
+def show_export_preview(work, aspect, guide):
+    subtitles = work / "clip.srt"
+    width = {"Vertical (9:16)": 215, "Landscape (16:9)": 560, "Square (1:1)": 360}[aspect]
+    insets = safe_insets(aspect, guide)
+    rule = "inset:" + " ".join(f"{value}%" for value in insets) if insets else "display:none"
+    unit_x, unit_y = ASPECT_RATIOS[aspect]
+    st.html(f"<style>.st-key-export-preview-media .ez-player{{aspect-ratio:{unit_x}/{unit_y};}}"
+            f".st-key-export-preview-media .ez-player::after{{{rule};}}</style>")
+    with st.container(key="export-preview-media"):
+        st.video(str(work / "clip.mp4"), subtitles={"Captions": subtitles} if subtitles.is_file() else None,
+                 width=width, alt="Export preview")
+    if insets:
+        st.caption("Guide only. Keep important text and faces inside the box. Platform overlays vary; the box is never exported.")
+
+
 @st.dialog("Export MP4", width="medium", on_dismiss=reset_export_dialog)
 def export_dialog(project, metadata, clip):
     settings = project_settings(project)[1]
@@ -1461,8 +1736,11 @@ def export_dialog(project, metadata, clip):
     layout, captions = st.columns(2)
     aspect = layout.selectbox("Aspect ratio", ASPECT_RATIOS)
     caption_mode = captions.selectbox("Captions", CAPTION_MODES, index=0 if settings.captions else 2)
-    framing_options = ("Auto speaker tracking", "Center crop", "Fit full source")
-    framing = st.selectbox("Framing", framing_options, index=framing_options.index(settings.framing))
+    framing_options = (*SOURCE_FRAMINGS, *MANUAL_FRAMINGS)
+    framing = st.selectbox("Framing", framing_options,
+                           index=framing_options.index(settings.framing) if settings.framing in framing_options else 0)
+    panels = export_panels(framing, f"export-{project.name}-{clip['id']}-{framing}")
+    guide = st.selectbox("Preview guides", SAFE_ZONES, help="Show an estimate of where to keep text and faces clear.")
     margin = settings.bottom_margin
     if caption_mode == "Burned in":
         position = st.slider("Caption distance from bottom (%)", 5, 45, round(margin / 12.8))
@@ -1471,7 +1749,14 @@ def export_dialog(project, metadata, clip):
 
     folder = export_folder_picker()
 
-    options = (project, clip["id"], clip["start"], clip["end"], aspect, caption_mode, framing, margin, settings)
+    try:
+        captions_revision = (subtitle_revision(project, clip["id"]),) if caption_mode != "None" else None
+    except (OSError, ValueError):
+        reset_export_dialog()
+        st.error("Saved subtitle corrections could not be read. Choose None to export without subtitles.")
+        return
+    options = (project, clip["id"], clip["start"], clip["end"], aspect, caption_mode, framing, margin,
+               settings, panels, captions_revision)
     preview = st.session_state.get("export_preview")
     if preview and preview[0] != options:
         st.session_state.pop("export_preview")
@@ -1485,7 +1770,7 @@ def export_dialog(project, metadata, clip):
         temp = tempfile.TemporaryDirectory(prefix="ezprop-export-")
         try:
             with st.spinner("Rendering preview…" if show_preview else "Rendering MP4…"):
-                prepare_export(project, clip, Path(temp.name), aspect, caption_mode, framing, margin)
+                prepare_export(project, clip, Path(temp.name), aspect, caption_mode, framing, margin, panels=panels)
         except ValueError as error:
             temp.cleanup()
             st.error(str(error))
@@ -1502,7 +1787,9 @@ def export_dialog(project, metadata, clip):
         if save:
             try:
                 stem = export_stem(source_name(metadata), clip["id"], clip["start"], aspect)
-                st.session_state["export_saved_files"] = save_export(project, clip["id"], work, folder, stem)
+                st.session_state["export_saved_files"] = save_export(
+                    project, clip["id"], work, folder, stem, expected_subtitles=captions_revision,
+                )
             except ValueError as error:
                 st.error(str(error))
             except OSError:
@@ -1516,15 +1803,10 @@ def export_dialog(project, metadata, clip):
             except OSError:
                 st.error("Could not open the export folder.")
     if preview:
-        subtitles = work / "clip.srt"
-        width = {"Vertical (9:16)": 215, "Landscape (16:9)": 560, "Square (1:1)": 360}[aspect]
-        st.video(
-            str(work / "clip.mp4"), subtitles={"Captions": subtitles} if subtitles.is_file() else None,
-            width=width, alt="Export preview",
-        )
+        show_export_preview(work, aspect, guide)
 
 
-def clip_actions(project, metadata, clip, saved, decision, video, key, allow_export, trends):
+def clip_actions(project, metadata, clip, saved, decision, video, key, allow_export, trends, *, stale_subtitles=False):
     """Show the copy and controls for a clip's current decision. Return the chosen decision, caption, and edited fields."""
     if discovery := clip.get("discovery"):
         with st.expander("Source and context"):
@@ -1546,21 +1828,22 @@ def clip_actions(project, metadata, clip, saved, decision, video, key, allow_exp
         hashtags = ""
     next_decision = None
     if decision == "Waiting":
-        with st.form(f"review-{key}", border=False):
-            post_title = st.text_input("Suggested title", post_title, max_chars=100)
-            caption = st.text_area(
-                "Suggested caption", caption, height=95,
-                help="Editable text for your social post. This does not change the subtitles in the video.",
-            )
-            hashtags = st.text_input("Suggested hashtags", hashtags, max_chars=160,
-                                     help="Optional. Keep, edit, or clear them. They are not inserted into your caption.")
-            if shorts_research_active():
-                st.caption("Based on public short-video samples, not platform-wide trends." if hashtags
-                           else "No relevant tags in recent public short-video samples yet.")
+        with st.form(f"review-{key}", border=False, enter_to_submit=False):
+            with st.expander("Edit suggested post text"):
+                post_title = st.text_input("Suggested title", post_title, max_chars=100)
+                caption = st.text_area(
+                    "Suggested caption", caption, height=95,
+                    help="Editable text for your social post. This does not change the subtitles in the video.",
+                )
+                hashtags = st.text_input("Suggested hashtags", hashtags, max_chars=160,
+                                         help="Optional. Keep, edit, or clear them. They are not inserted into your caption.")
+                if shorts_research_active():
+                    st.caption("Based on public short-video samples, not platform-wide trends." if hashtags
+                               else "No relevant tags in recent public short-video samples yet.")
+                edited = st.form_submit_button("Save edits", width="stretch")
             left, right = st.columns(2)
-            approved = left.form_submit_button("Approve", type="primary", width="stretch")
+            approved = left.form_submit_button("Approve", type="primary", width="stretch", disabled=stale_subtitles)
             rejected = right.form_submit_button("Reject", width="stretch")
-            edited = st.form_submit_button("Save edits", width="stretch")
         if approved or rejected or edited:
             next_decision = "Approved" if approved else "Rejected" if rejected else "Waiting"
     else:
@@ -1590,6 +1873,77 @@ def clip_actions(project, metadata, clip, saved, decision, video, key, allow_exp
     return (target if chosen else None), caption, {}
 
 
+def edit_clip_subtitles(project, metadata, clip, key):
+    from subtitle_edits import MAX_TEXT, edit_path, editor_rows, save
+
+    clip_id = clip["id"]
+    path = project / "transcript.json"
+    if not path.is_file():
+        return False
+    edited = edit_path(project, clip_id).is_file()
+    stale = edited and project_settings(project)[1].captions and not render_is_current(project, clip_id)
+    if stale:
+        st.warning("This preview has old subtitles. Refresh it before reviewing and approving.")
+        if st.button("Refresh clip preview", key=f"subtitles-rebuild-{key}",
+                     icon=":material/refresh:", width="stretch"):
+            queue_render(project, metadata)
+    token = "open-subtitle-editor"
+    opened = st.session_state.get(token) == key
+    if st.button("Close subtitle editor" if opened else "Edit subtitles", key=f"subtitles-toggle-{key}",
+                 icon=":material/subtitles:", width="stretch"):
+        st.session_state[token] = None if opened else key
+        st.rerun()
+    if not opened:
+        return stale
+    try:
+        words = read_json(path)
+        version, rows = editor_rows(project, clip, words)
+    except (OSError, ValueError):
+        st.error("Could not open subtitles for this clip.")
+        return stale
+    if not rows:
+        st.caption("No timed subtitles for this clip.")
+        return stale
+    page_size = 8
+    page_count = (len(rows) + page_size - 1) // page_size
+    selected = 0
+    if page_count > 1:
+        selected = st.selectbox("Subtitle page", range(page_count),
+                                format_func=lambda n: f"{n + 1} of {page_count}",
+                                key=f"subtitles-page-{key}-{page_count}")
+    st.caption("Fix text here without changing its timing. These are video subtitles, not your suggested post caption.")
+    if not project_settings(project)[1].captions:
+        st.caption("This preview has captions off. Your corrections still apply when you export with captions.")
+    with st.form(f"subtitle-lines-{key}-{selected}", border=False):
+        fields = {}
+        for index, when, original, value in rows[selected * page_size:(selected + 1) * page_size]:
+            position = format_time(max(0, when - clip["start"] / FPS), precise=True)
+            fields[index] = st.text_input(f"Line {index + 1} at {position}", value,
+                                         help=f"Original: {original}",
+                                         max_chars=max(MAX_TEXT, len(original), len(value)),
+                                         key=f"subtitle-text-{key}-{version or 'original'}-{index}")
+        saved = st.form_submit_button("Save subtitle corrections", type="primary")
+        if edited:
+            confirmed = st.checkbox("Confirm restoring all original lines", key=f"subtitle-reset-ok-{key}-{version}")
+            reset = st.form_submit_button("Restore original subtitles")
+        else:
+            reset = confirmed = False
+    if saved or reset:
+        if reset and not confirmed:
+            st.info("Check the confirmation box to restore the original text.")
+            return stale
+        try:
+            changed = save(project, clip, words, fields, expected=version, reset=reset)
+        except (OSError, ValueError) as exc:
+            st.error(str(exc) if isinstance(exc, ValueError) else "Could not save subtitle corrections.")
+        else:
+            if changed:
+                st.session_state["subtitle-notice"] = (key, "Original subtitles restored." if reset else "Subtitle corrections saved.")
+                st.rerun()
+            st.info("No subtitle changes to save.")
+    return stale
+
+
 def review_card(project, metadata, clip, title, saved, decision, *, allow_export=False,
                 within_source=False, trends=None):
     clip_id = clip["id"]
@@ -1609,7 +1963,20 @@ def review_card(project, metadata, clip, title, saved, decision, *, allow_export
                 f'{source}<p class="clip-meta"><span class="clip-time">{format_time(start, True)}–{format_time(end, True)}</span>'
                 f' · {end - start:.1f} s</p><p class="clip-reason">{escape(clip["reason"])}</p>'
             )
-            next_decision, caption, details = clip_actions(project, metadata, clip, saved, decision, video, key, allow_export, trends)
+            if signals := clip.get("picker_signals"):
+                labels = {"public lengths": "public clip-length patterns", "review feedback": "your review history"}
+                notes = ", ".join(labels[signal] for signal in signals if signal in labels)
+                if notes:
+                    st.caption(f"Picker considered {notes}.")
+            notice = st.session_state.get("subtitle-notice")
+            if notice and notice[0] == key:
+                st.success(notice[1])
+                st.session_state.pop("subtitle-notice", None)
+            stale_subtitles = edit_clip_subtitles(project, metadata, clip, key) if decision == "Waiting" else False
+            next_decision, caption, details = clip_actions(
+                project, metadata, clip, saved, decision, video, key, allow_export, trends,
+                stale_subtitles=stale_subtitles,
+            )
         if next_decision:
             if next_decision == "Approved" and not caption.strip():
                 st.error("Add a caption before approving.")
@@ -1641,6 +2008,47 @@ def clip_rows(projects, view, focus=None):
     return rows
 
 
+def toggle_approved_batch():
+    st.session_state["approved_batch_open"] = not st.session_state.get("approved_batch_open", False)
+    st.session_state.pop("approved_batch_result", None)
+
+
+def approved_batch_panel(rows):
+    options = {f"{project.name}-{clip['id']}": (project, source_name(metadata), clip)
+               for project, metadata, clip, _, _ in rows}
+    chosen = st.multiselect(
+        "Approved clips", tuple(options),
+        format_func=lambda key: f"{options[key][1]} · Clip {options[key][2]['id']} · "
+                                f"{format_time(options[key][2]['start'] / FPS)}",
+        max_selections=50,
+    )
+    include_srt = st.checkbox("Include separate SRT captions", value=True)
+    st.caption("Uses the existing MP4s as rendered. Saved post titles, captions, and hashtags go in Post copy.txt. Nothing is posted.")
+    folder = export_folder_picker()
+    if st.button("Save batch", type="primary", disabled=not chosen or not folder.is_dir()):
+        try:
+            with st.spinner("Saving the approved clips locally."):
+                target, missing = save_approved_batch([options[key] for key in chosen], folder,
+                                                      include_srt=include_srt)
+        except ValueError as error:
+            st.error(str(error))
+        except OSError:
+            st.error("Could not save the batch. Check your export folder and available space.")
+        else:
+            st.session_state["approved_batch_result"] = (target, missing, len(chosen))
+
+    if saved := st.session_state.get("approved_batch_result"):
+        target, missing, count = saved
+        st.success(f"Saved {count} clips to {target}.")
+        if missing:
+            st.warning(f"{len(missing)} clips had no timed captions. Their MP4s are included.")
+        if st.button("Open batch folder", icon=":material/folder_open:"):
+            try:
+                os.startfile(target)
+            except OSError:
+                st.error("Could not open the export folder.")
+
+
 def clips_panel(projects, page):
     head = page_head({"Waiting": "Clips to review", "Approved": "Approved clips", "Rejected": "Rejected clips"}[page])
     view = page
@@ -1654,7 +2062,7 @@ def clips_panel(projects, page):
         st.button("Show all videos", on_click=set_page, args=("Waiting",))
     else:
         focus = None
-    rows = clip_rows(projects, view, focus)
+    rows = waiting_rows if view == "Waiting" and not focus else clip_rows(projects, view, focus)
     if not rows:
         if focus is not None:
             st.info("No clips from this video are waiting to be reviewed.")
@@ -1665,12 +2073,40 @@ def clips_panel(projects, page):
             "Rejected": ("No rejected clips", "Clips you reject stay here in case you change your mind."),
             "Trash": ("Trash is empty",),
         }[view])
+        if view == "Waiting":
+            st.button("Open processing queue", key="empty-review-queue", on_click=set_page, args=("Queue",))
+        elif view == "Approved":
+            st.button("Review clips", key="empty-approved-review", on_click=set_page, args=("Waiting",))
         return
+    if view != "Trash":
+        st.caption({"Waiting": "Watch each clip and approve the ones you want to export.",
+                    "Approved": "Export a single clip or a batch. Exporting does not post.",
+                    "Rejected": "Rejected clips can be moved to Trash. Open Trash to restore them."}[view])
+    if focus is None:
+        sources = {project.name: source_name(metadata) for project, metadata, *_ in rows}
+        if len(sources) > 1:
+            selected_source = st.selectbox("Filter by video", ("", *sources),
+                                           format_func=lambda key: sources.get(key, "All videos"),
+                                           key=f"clip-source-filter-{view}")
+            if selected_source:
+                rows = [row for row in rows if row[0].name == selected_source]
+        else:
+            selected_source = ""
+    else:
+        selected_source = focus
+    st.caption(f"{len(rows)} {'clip' if len(rows) == 1 else 'clips'}")
     head.html(VOLUME_CONTROL, width="content")
+    if view == "Approved" and local_mode():
+        batch_open = st.session_state.get("approved_batch_open", False)
+        head.button("Close batch export" if batch_open else "Export batch",
+                    key="toggle-approved-batch", icon=":material/download:", on_click=toggle_approved_batch)
+        if batch_open:
+            with st.container(border=True):
+                approved_batch_panel(rows)
     page_size = 12
     if len(rows) > page_size:
         last = (len(rows) - 1) // page_size + 1
-        batch = st.selectbox("Page", range(1, last + 1), key=f"clip-page-{view}-{focus or 'all'}", width=140) - 1
+        batch = st.selectbox("Page", range(1, last + 1), key=f"clip-page-{view}-{selected_source or 'all'}", width=140) - 1
         rows = rows[batch * page_size:(batch + 1) * page_size]
     trends = local_cache() if view == "Waiting" else {}
     with st.container(key="clip-grid"):
@@ -1847,16 +2283,15 @@ if page == "Review" and project not in projects:
 with st.sidebar, st.container(key="studio-navigation"):
     st.html(f'<div class="sidebar-brand"><img src="/studio/mark.svg" alt="">{APP_NAME}</div>')
     active = st.session_state["active_jobs"] = active_job_ids(list_jobs(owner, include_completed=False))
-    st.session_state.setdefault("watched_jobs", set()).update(active)
-    counts = {
-        "Queue": len(active),
-        "Waiting": len(clip_rows(projects, "Waiting")),
-    }
+    waiting_rows = clip_rows(projects, "Waiting")
+    st.session_state["waiting_clip_count"] = len(waiting_rows)
+    counts = {"Queue": len(active), "Waiting": len(waiting_rows)}
     for group, links in (
-        ("", (
+        ("Start here", (
             ("Home", ":material/home:", "Home"),
             ("Discover", ":material/explore:", "Find Content"),
             ("Add video", ":material/add_circle:", "Add Source"),
+            ("Create video", ":material/movie:", "Create video"),
         )),
         ("Videos", (
             ("Saved videos", ":material/video_library:", "Saved"),
@@ -1867,11 +2302,16 @@ with st.sidebar, st.container(key="studio-navigation"):
             ("Approved", ":material/check_circle:", "Approved"),
             ("Rejected", ":material/block:", "Rejected"),
         )),
-        ("", (("Settings", ":material/settings:", "Settings"),)),
+        ("", (
+            ("How it works", ":material/help_outline:", "How it works"),
+            ("Settings", ":material/settings:", "Settings"),
+        )),
     ):
         if group:
             st.html(f'<div class="nav-heading">{group}</div>')
         for label, icon, target in links:
+            if target == "Create video" and (not local_mode() or os.name != "nt"):
+                continue
             selected = page == target or (page == "Review" and target == "Saved")
             st.button(label, key=f"nav-{target}", icon=icon, width="stretch",
                       type="primary" if selected else "tertiary",
@@ -1892,6 +2332,13 @@ with st.container(key=f"page-{PAGES[page][0]}"):
         find_content_panel()
     elif page == "Add Source":
         source_panel(defaults)
+    elif page == "Create video":
+        if local_mode() and os.name == "nt":
+            from video_creator_panel import creator_panel
+            page_head("Create video")
+            creator_panel()
+        else:
+            empty_state("Create video is local only", "Open EZProp on a Windows PC to try it.")
     elif page == "Saved":
         source_library(projects)
     elif page == "Queue":
@@ -1900,5 +2347,7 @@ with st.container(key=f"page-{PAGES[page][0]}"):
         review_page(project, projects[project])
     elif page == "Settings":
         settings_panel(projects, defaults)
+    elif page == "How it works":
+        how_it_works_panel()
     else:
         clips_panel(projects, page)

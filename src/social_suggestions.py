@@ -4,6 +4,7 @@ import math
 import os
 import re
 import statistics
+import sqlite3
 import time
 from datetime import date
 from itertools import islice
@@ -51,7 +52,16 @@ def read_cache(path):
 
 
 def local_cache():
-    return read_cache(cache_path()) if active() else {"posts": []}
+    if not active():
+        return {"posts": []}
+    from clip_research import import_path, usable_twitch
+    from picker_learning import read_json_local
+    now = time.time()
+    state = read_cache(cache_path())
+    state["posts"] = [p for p in state["posts"] if isinstance(p, dict) and usable_twitch(p, now)]
+    observations = read_json_local(import_path(), 1_000_000)
+    state["supplemental"] = recent_posts({"posts": observations if isinstance(observations, list) else []}, now)
+    return state
 
 
 def metadata_sample(info, channel, now):
@@ -81,6 +91,7 @@ def metadata_sample(info, channel, now):
             break
     views, likes = (info.get(k) for k in ("view_count", "like_count"))
     return {"id": identifier, "channel": channel, "published": published,
+            "duration_seconds": round(duration, 1),
             "views": views if type(views) is int and views >= 0 else None,
             "likes": likes if type(likes) is int and likes >= 0 else None,
             "tags": list(tags.values()), "title_words": len(WORDS.findall(TAG.sub("", title))),
@@ -164,9 +175,16 @@ def research_worker(stop):
         with FileLock(str(path.with_suffix(".lock"))).acquire(timeout=0):
             while not stop.is_set():
                 now = time.time()
-                from clip_research import RETRY, TARGET, coverage, quota_cycle
+                from clip_research import RETRY, TARGET, coverage, quota_cycle, usable_twitch
                 state = read_cache(path)
+                from research_library import archive_posts, enabled
+                if enabled() and not path.with_name("public-research.sqlite3").exists():
+                    try:
+                        archive_posts(state["posts"], now, path=path.with_name("public-research.sqlite3"))
+                    except (OSError, sqlite3.Error):
+                        logging.warning("Could not initialize the public clip research archive.")
                 current = coverage(state, now)
+                current = [p for p in current if usable_twitch(p, now)]
                 if state.get("quota_version") == 1 and len(current) >= TARGET:
                     expires = min(p["observed_at"] for p in current) + REFRESH_SECONDS
                     stop.wait(max(5, expires - now))

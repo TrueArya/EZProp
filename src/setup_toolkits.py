@@ -252,7 +252,15 @@ def extras():
     print("2. YouTube import (Deno via WinGet if Deno or Node is missing)")
     print("3. Ollama ranking + Qwen2.5 3B (about 1.9 GB; commercial use requires permission)")
     print("4. Switch back to basic ranking (no downloads)")
-    choice = input("Choose 1, 2, 3, or 4 (Enter to cancel): ").strip()
+    print("5. Natural narration (Kokoro, about 170 MB of downloads; no account)")
+    choice = input("Choose 1-5 (Enter to cancel): ").strip()
+    if choice == "5":
+        print("Downloads pinned voice assets from GitHub and Python wheels from PyPI.")
+        print("Installs for this Windows user only. Narration runs offline.")
+        if consent():
+            from setup_narration import install
+            install()
+        return
     if choice == "4":
         choose_ranker("basic")
     elif choice == "2" and (exe("deno") or exe("node")):

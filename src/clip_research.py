@@ -1,15 +1,22 @@
 """Bounded, metadata-only short video research across public platforms."""
+import csv
+import io
 import json
+import os
 import logging
 import re
+import sqlite3
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timezone
 from html import unescape
 from urllib.error import URLError
 from urllib.parse import urlencode
 from urllib.request import Request, HTTPRedirectHandler, build_opener
 
+EXTRA_PLATFORMS = ("Instagram Reels", "Facebook Reels", "Twitch Clips", "Rumble")
+IMPORT_NAME = "authorized-clip-observations.json"
+IMPORT_LIMIT = 256_000
 TARGET = 100
 WINDOW = 12 * 60 * 60
 RETRY = 2 * 60 * 60
@@ -23,9 +30,9 @@ class NoRedirects(HTTPRedirectHandler):
         return None
 
 
-def _get(endpoint, params):
-    # Only call fixed, credential-free public API endpoints. Ignore redirects and cap the response.
-    req = Request(endpoint + "?" + urlencode(params), headers={"Accept": "application/json"})
+def _get(endpoint, params, headers=None):
+    # Fixed API endpoints only; block redirects, especially for authenticated requests.
+    req = Request(endpoint + "?" + urlencode(params), headers={"Accept": "application/json", **(headers or {})})
     with build_opener(NoRedirects).open(req, timeout=7) as stream:
         data = stream.read(2_000_001)
     if len(data) > 2_000_000:
@@ -33,7 +40,19 @@ def _get(endpoint, params):
     return json.loads(data)
 
 
-def _public_record(platform, key, channel, title, description, duration, stamp, views, likes, now):
+def _count(value):
+    return value if type(value) is int and 0 <= value <= 10**12 else None
+
+
+def _iso_stamp(value):
+    try:
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return int(dt.timestamp()) if dt.tzinfo else None
+    except (AttributeError, TypeError, ValueError, OSError, OverflowError):
+        return None
+
+
+def _public_record(platform, key, channel, title, description, duration, stamp, views, likes, now, *, dislikes=None, comments=None):
     from social_suggestions import GENERIC, LOOKBACK_SECONDS, STOP_WORDS, TAG, WORDS
     if (not isinstance(key,str) or not re.fullmatch(r"[\w-]{3,64}",key,re.ASCII)
             or not isinstance(title,str) or not title.strip()
@@ -52,8 +71,9 @@ def _public_record(platform, key, channel, title, description, duration, stamp, 
         if len(tags) >= 24:
             break
     return {"id": f"{platform}:{key}", "platform": platform, "channel": str(channel or "Unknown")[:80],
-            "published": stamp, "views": views if type(views) is int and views >= 0 else None,
-            "likes": likes if type(likes) is int and likes >= 0 else None,
+            "published": stamp, "duration_seconds": round(duration, 1),
+            "views": views if type(views) is int and views >= 0 else None,
+            "likes": _count(likes), "dislikes": _count(dislikes), "comments": _count(comments),
             "tags": list(tags.values()), "title_words": len(WORDS.findall(TAG.sub("", title))),
             "has_description": bool(description.strip()),
             "description_words": len(WORDS.findall(TAG.sub("", description)))}
@@ -109,10 +129,109 @@ def peertube(now):
                 continue
             record = _public_record("PeerTube", row.get("uuid"), channel.get("displayName"), row.get("name"),
                                     row.get("description"), row.get("duration"), stamp, row.get("views"),
-                                    row.get("likes"), now)
+                                    row.get("likes"), now, dislikes=row.get("dislikes"))
             if record:
                 samples.append(record)
     return samples[:36]
+
+
+def twitch_config():
+    client = os.getenv("EZPROP_TWITCH_CLIENT_ID", "").strip()
+    token = os.getenv("EZPROP_TWITCH_APP_TOKEN", "").strip()
+    channels = tuple(dict.fromkeys(os.getenv("EZPROP_TWITCH_BROADCASTER_IDS", "").replace(",", " ").split()))[:6]
+    if (re.fullmatch(r"[a-zA-Z0-9_-]{8,128}", client)
+            and re.fullmatch(r"[a-zA-Z0-9_.-]{8,256}", token)
+            and channels and all(re.fullmatch(r"[0-9]{1,20}", channel) for channel in channels)):
+        return client, token, channels
+    return None
+
+
+def twitch(now):
+    config = twitch_config()
+    if not config:
+        return []
+    client, token, channels = config
+    headers = {"Client-Id": client, "Authorization": f"Bearer {token}"}
+    start = datetime.fromtimestamp(now - 7 * 86400, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    stop = datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    samples = []
+    for channel in channels:
+        try:
+            rows = _get("https://api.twitch.tv/helix/clips", {
+                "broadcaster_id": channel, "first": 4, "started_at": start, "ended_at": stop,
+            }, headers).get("data", [])
+        except (OSError, ValueError, AttributeError):
+            break
+        if not isinstance(rows, list):
+            continue
+        for row in rows[:4]:
+            if not isinstance(row, dict) or row.get("broadcaster_id") != channel:
+                continue
+            # Keep count and duration only. No clip text, chat, URL, footage, or creator display name.
+            record = _public_record("Twitch Clips", row.get("id"), channel, "Clip", "",
+                                    row.get("duration"), _iso_stamp(row.get("created_at")),
+                                    row.get("view_count"), None, now)
+            if record:
+                record.update(source="twitch_api", title_words=0)
+                samples.append(record)
+    return samples[:24]
+
+
+def parse_observations(raw, now):
+    """Opt-in, local-only observations that the operator has permission to use."""
+    if len(raw) > IMPORT_LIMIT:
+        raise ValueError("Use a CSV under 250 KB.")
+    required = {"platform", "id", "publisher", "published_at", "duration_seconds"}
+    optional = ("views", "likes", "dislikes", "comments")
+    def number(value):
+        value = value.strip()
+        return int(value) if re.fullmatch(r"[0-9]{1,12}", value) else None
+
+    try:
+        reader = csv.DictReader(io.StringIO(raw.decode("utf-8-sig")), strict=True)
+        fields = reader.fieldnames or []
+        if (not required.issubset(fields) or len(set(fields)) != len(fields)
+                or set(fields) - required - set(optional)):
+            raise ValueError("Use the observation CSV columns shown below.")
+        result = {}
+        for ix, row in enumerate(reader):
+            if ix >= 500:
+                raise ValueError("Use at most 500 observation rows.")
+            if None in row or any(value is None for value in row.values()):
+                raise ValueError(f"Observation row {ix + 2} has the wrong number of columns.")
+            platform, ident, publisher = (row[key].strip() for key in ("platform", "id", "publisher"))
+            if platform not in EXTRA_PLATFORMS or not re.fullmatch(r"[A-Za-z0-9_-]{3,64}", ident):
+                raise ValueError(f"Observation row {ix + 2} has an unsupported platform or post ID.")
+            if not re.fullmatch(r"[\w. -]{1,80}", publisher):
+                raise ValueError(f"Observation row {ix + 2} needs a publisher name or ID.")
+            stamp = _iso_stamp(row["published_at"].strip())
+            duration = row["duration_seconds"].strip()
+            if not re.fullmatch(r"[0-9]{1,3}(?:\.[0-9]{1,2})?", duration) or stamp is None:
+                raise ValueError(f"Observation row {ix + 2} needs a duration and timezone-aware publication time.")
+            counts = {key: number(row.get(key, "")) for key in optional}
+            if any(row.get(key, "").strip() and counts[key] is None for key in optional):
+                raise ValueError(f"Observation row {ix + 2} has an invalid count. Leave unavailable values blank.")
+            record = _public_record(platform, ident, publisher, "Clip", "", float(duration), stamp,
+                                    counts["views"], counts["likes"], now,
+                                    dislikes=counts["dislikes"], comments=counts["comments"])
+            if record:
+                result[record["id"]] = {**record, "source": "local_import", "observed_at": now, "title_words": 0}
+        if not result:
+            raise ValueError("No eligible 8–180 second observations from the last 14 days.")
+        return list(result.values())
+    except (UnicodeError, csv.Error) as exc:
+        raise ValueError("Use a valid UTF-8 CSV.") from exc
+
+
+def import_path():
+    from workspace import storage
+    return storage() / IMPORT_NAME
+
+
+def usable_twitch(item, now):
+    stamp = item.get("observed_at")
+    return (item.get("source") != "twitch_api"
+            or (bool(twitch_config()) and type(stamp) is int and 0 <= now - stamp < WINDOW))
 
 
 def coverage(state, now):
@@ -128,18 +247,28 @@ def coverage(state, now):
 
 def report(state, now):
     rows = coverage(state, now)
+    supplemental = state.get("supplemental", ())
+    metrics = {}
+    for item in (*rows, *supplemental):
+        if now - item.get("published", 0) > 14 * 86400:
+            continue
+        key = item["platform"]
+        field = metrics.setdefault(key, Counter())
+        for metric in ("views", "likes", "dislikes", "comments"):
+            field[metric] += _count(item.get(metric)) is not None
     return {"total": len(rows), "platforms": dict(Counter(r["platform"] for r in rows)),
             "descriptions": sum(r.get("has_description", False) for r in rows),
             "with_hashtags": sum(bool(r.get("tags")) for r in rows),
-            "target": TARGET}
+            "target": TARGET, "imported": dict(Counter(r["platform"] for r in supplemental)),
+            "metrics": metrics}
 
 
 def quota_cycle(path, stop, now, sources=None, youtube=None):
     from pipeline import write_json
     from social_suggestions import CHANNELS, read_cache, recent_posts, scrape_public_shorts
     state = read_cache(path)
-    history = {p["id"]: p for p in recent_posts(state,now) if "id" in p}
-    fresh_ids = {p["id"] for p in coverage(state,now)}
+    history = {p["id"]: p for p in recent_posts(state,now) if "id" in p and usable_twitch(p, now)}
+    fresh_ids = {p["id"] for p in coverage(state,now) if p["id"] in history}
     cycle_ids = set()
     for key in tuple(history):
         if key.startswith("YouTube:") and key.split(":",1)[1] in history:
@@ -175,6 +304,13 @@ def quota_cycle(path, stop, now, sources=None, youtube=None):
         posts = sorted(history.values(), key=lambda p: (p.get("observed_at",0), p["published"]),
                        reverse=True)[:700]
         write_json(path, {"posts":posts,"checked":now,"next_group":next_group,"quota_version":1})
+        try:
+            from research_library import archive_posts, enabled
+            if enabled():
+                archive_posts((history[key] for key in cycle_ids), now,
+                              path=path.with_name("public-research.sqlite3"))
+        except (OSError, sqlite3.Error):
+            logging.warning("Public clip research refreshed, but its archive could not be written.")
 
     def yt(channel):
         fn = youtube or scrape_public_shorts
@@ -186,6 +322,10 @@ def quota_cycle(path, stop, now, sources=None, youtube=None):
     with ThreadPoolExecutor(max_workers=4) as pool:
         suppliers = (dailymotion, peertube) if sources is None else sources
         public = [pool.submit(provider, now) for provider in suppliers]
+        # Give the opt-in source a small share without crowding out the default feeds.
+        twitch_job = pool.submit(twitch, now) if sources is None and twitch_config() else None
+        if twitch_job:
+            record(twitch_job.result(), limit=min(20, max(0, TARGET - 24 - len(fresh_ids))))
         # Save intermediate passes so progress is visible while the longer YouTube lookup runs.
         for job in public:
             if stop.is_set():

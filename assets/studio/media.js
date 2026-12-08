@@ -127,6 +127,23 @@
     }
   });
 
+  // Connect the creator timeline only to its own local preview. Other iframes/players are ignored.
+  const creatorFrame = () => document.querySelector(".st-key-create-timeline-host iframe");
+  const creatorPreview = () => document.querySelector(".st-key-create-video-preview video");
+  window.addEventListener("message", event => {
+    if (event.origin !== location.origin || event.source !== creatorFrame()?.contentWindow
+        || event.data?.type !== "ezprop:creator-seek" || !Number.isFinite(event.data.seconds)) return;
+    const video = creatorPreview();
+    if (video && Number.isFinite(video.duration)) {
+      video.currentTime = Math.max(0, Math.min(video.duration, event.data.seconds));
+    }
+  });
+  function syncCreatorPlayhead(video) {
+    if (video === creatorPreview()) {
+      creatorFrame()?.contentWindow?.postMessage({type: "ezprop:creator-time", seconds: video.currentTime}, location.origin);
+    }
+  }
+
   // Media events do not bubble, so listen on the way down.
   const onMedia = (type, handle) => document.addEventListener(type, event => {
     if (event.target instanceof HTMLVideoElement) handle(event.target, playerOf(event.target));
@@ -137,7 +154,11 @@
   };
   onMedia("loadeddata", video => video.classList.add("is-ready"));
   onMedia("loadedmetadata", (video, player) => player && showTime(player));
-  onMedia("timeupdate", (video, player) => player && showTime(player));
+  onMedia("timeupdate", (video, player) => {
+    if (player) showTime(player);
+    syncCreatorPlayhead(video);
+  });
+  onMedia("seeked", syncCreatorPlayhead);
   onMedia("play", (video, player) => {
     if (!player) return;
     player.classList.add("is-playing");

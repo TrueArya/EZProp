@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline';">
+<title>Create video timeline</title>
+<style>
+:root{color-scheme:dark;font:13px system-ui,sans-serif;color:#edf2ff}
+*{box-sizing:border-box}body{margin:0}button,input{font:inherit}button{color:inherit;border:1px solid #536481;background:#243649;border-radius:5px;padding:.25rem .55rem;cursor:pointer}
+button:focus-visible,input:focus-visible{outline:2px solid #ffd680;outline-offset:1px}button:disabled{opacity:.5;cursor:default}
+.toolbar{display:flex;gap:.4rem;align-items:center;flex-wrap:wrap;background:#182538;padding:7px 9px;border-radius:8px 8px 0 0}
+#time{margin-left:auto;font-variant-numeric:tabular-nums;color:#ffd680}.hint{color:#afbfd2;font-size:11px}
+.viewport{overflow-x:auto;background:#101b29;border:1px solid #344259;border-radius:0 0 8px 8px}
+.layout{display:grid;grid-template-columns:74px minmax(0,1fr);min-width:100%;position:relative}
+.label{position:sticky;left:0;z-index:4;background:#182538;padding:8px 5px 0 8px;color:#cddbed;border-bottom:1px solid #344259;line-height:17px}
+.row{position:relative;background:#101c2a;border-bottom:1px solid #344259;height:29px}
+.video{height:40px}.ruler{height:29px;cursor:crosshair}
+.tick{position:absolute;bottom:0;border-left:1px solid #54657c;height:8px;pointer-events:none}
+.tick span{position:absolute;bottom:9px;left:3px;color:#afc5df;font-size:10px;white-space:nowrap}
+.block{position:absolute;top:3px;height:22px;display:block;text-align:left;padding:2px 4px;border-radius:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.shot{height:33px;background:#233d64;border-color:#547db5;cursor:grab;touch-action:none}.shot[aria-pressed=true]{background:#295784;box-shadow:inset 0 0 0 1px #c2e1ff}
+.imported{background:#2e6482;border-color:#73b6cf;cursor:ew-resize;touch-action:none}
+.imported[aria-invalid=true]{background:#754737;border-color:#f3ad84}
+.shot.active{opacity:.55;cursor:grabbing}.shot.drop-left{border-left:4px solid #ffd680}.shot.drop-right{border-right:4px solid #ffd680}
+.voice,.captions,.music,.credits{border-color:transparent}.credits{background:#564c3d;height:33px}.voice{background:#245749}.captions{background:#574176}.music{background:#554625}
+.needle{position:absolute;height:100%;width:2px;background:#ffd680;z-index:3;pointer-events:none;top:0;transform:translateX(-1px)}
+.needle:before{content:"";position:absolute;top:0;left:-4px;border:5px solid transparent;border-top-color:#ffd680}
+.seekbar{padding:4px 0 0;display:flex;gap:7px;align-items:center;color:#e7efff}.seekbar input{flex:1;min-width:0;accent-color:#dcab4c}
+@media(max-width:400px){.layout{grid-template-columns:64px minmax(0,1fr)}.label{font-size:11px}.hint{display:none}}
+</style>
+</head>
+<body>
+<div class="toolbar" aria-label="Timeline controls"><button id="zoomout" title="Zoom out" aria-label="Zoom out">−</button><button id="fit" title="Fit project">Fit</button><button id="zoomin" title="Zoom in" aria-label="Zoom in">+</button><span id="status" class="hint"></span><span id="time" aria-live="polite"></span></div>
+<div class="viewport" id="viewport"><div class="layout" id="layout"></div></div>
+<label class="seekbar">Playhead <input id="seek" type="range" min="0" max="0" step=".01" value="0"></label>
+<script>
+"use strict";
+const $=id=>document.getElementById(id), layout=$("layout"), viewport=$("viewport"), seek=$("seek");
+let scrub=false, args=null, zoom=1, needle, ruler, shots=[], dragging=null, counter=0, current=0, suppressClick=false;
+const send=(type,more)=>window.parent.postMessage({isStreamlitMessage:true,type,...more},window.location.origin);
+const action=(type,payload)=>send("streamlit:setComponentValue",{dataType:"json",value:{type,...payload,id:Date.now()+"-"+(++counter)+"-"+Math.random().toString(36).slice(2)}});
+const pct=t=>Math.min(100,100*t/Math.max(.001,args.duration))+"%";
+const clock=t=>{
+  const ds=Math.floor(t*10+.00001);
+  return Math.floor(ds/600)+":"+String(Math.floor(ds/10)%60).padStart(2,"0")+"."+ds%10;
+};
+function position(sec,commit){
+  current=Math.min(args.duration,Math.max(0,sec));
+  $("time").textContent=clock(current)+" / "+clock(args.duration);
+  seek.value=current;
+  seek.setAttribute("aria-valuetext",clock(current));
+  if(needle&&ruler) needle.style.left=(ruler.offsetLeft+ruler.clientWidth*current/Math.max(.001,args.duration))+"px";
+  if(commit){
+    if(args.preview){
+      window.parent.postMessage({type:"ezprop:creator-seek",seconds:current},location.origin);
+      return;
+    }
+    const scene=args.scenes.find(s=>s.end>current) || args.scenes.at(-1);
+    action("seek",{seconds:current,scene:scene?.id});
+  }
+}
+function row(label,cls){
+  const labelBox=document.createElement("div"), track=document.createElement("div");
+  labelBox.className="label";labelBox.textContent=label;track.className="row "+cls;
+  layout.append(labelBox,track);return track;
+}
+function block(track,cls,start,end,label,details){
+  const el=document.createElement("button");
+  el.type="button";el.className="block "+cls;el.style.left=pct(start);
+  el.style.width="max(2px, calc("+pct(end-start)+" - 2px))";
+  el.textContent=label;el.title=details;track.append(el);return el;
+}
+function order(scene,next){
+  const ids=args.scenes.map(s=>s.id), from=ids.indexOf(scene.id);
+  ids.splice(from,1);ids.splice(next,0,scene.id);
+  if(from!==next)action("order",{order:ids,scene:scene.id});
+}
+function draw(){
+  if(!args)return;
+  const oldScroll=viewport.scrollLeft, focus=document.activeElement?.dataset.scene;
+  layout.style.width=zoom*100+"%";
+  layout.replaceChildren();shots=[];
+  ruler=row("Time","ruler");
+  ruler.addEventListener("click",ev=>{
+    const r=ruler.getBoundingClientRect();
+    position((ev.clientX-r.left)/r.width*args.duration,true);
+  });
+  const steps=[.5,1,2,5,10,15,30,60,120], step=steps.find(s=>s>=args.duration/Math.max(3,Math.floor(ruler.clientWidth/62))) || 120;
+  for(let n=0;n<args.duration;n+=step){
+    const tick=document.createElement("div"), text=document.createElement("span");
+    tick.className="tick";tick.style.left=pct(n);text.textContent=n+"s";tick.append(text);ruler.append(tick);
+  }
+  const video=row("Video","video"), voice=row("Voice",""), caps=row("Captions",""), music=row("Music","");
+  args.scenes.forEach((scene,i)=>{
+    const el=block(video,"shot",scene.start,scene.end,(i+1)+" "+scene.title,
+                   scene.title+" | "+scene.visual+" | "+scene.transition+" | "+clock(scene.start)+"–"+clock(scene.end));
+    el.dataset.scene=scene.id;shots.push(el);el.setAttribute("aria-pressed",String(scene.id===args.selected));
+    el.setAttribute("aria-label","Scene "+(i+1)+": "+scene.title+". Alt plus left or right arrow to move.");
+    el.addEventListener("click",()=>{if(!suppressClick)action("select",{scene:scene.id});});
+    el.addEventListener("keydown",ev=>{
+      if(!ev.altKey || !["ArrowLeft","ArrowRight"].includes(ev.key))return;
+      ev.preventDefault();order(scene,Math.max(0,Math.min(args.scenes.length-1,i+(ev.key==="ArrowLeft"?-1:1))));
+    });
+    el.addEventListener("pointerdown",ev=>{
+      if(ev.button!==0)return;
+      dragging={el,scene,i,x:ev.clientX,pointer:ev.pointerId,moved:false,next:i};el.setPointerCapture(ev.pointerId);
+    });
+    if(scene.voice){
+      const left=scene.cues[0]?.[0]??0, right=scene.cues.at(-1)?.[1]??(scene.end-scene.start);
+      const b=block(voice,"voice",scene.start+left,scene.start+right,"Narration",scene.title+" narration");
+      b.addEventListener("click",()=>position(scene.start+left,true));
+    }
+    if(args.captions) for(const [a,b,line] of scene.cues){
+      const cue=block(caps,"captions",scene.start+a,scene.start+b,line,line);
+      cue.addEventListener("click",()=>position(scene.start+a,true));
+    }
+  });
+  if(args.credits.length)block(video,"credits",...args.credits,"Credits","Optional visual credits")
+    .addEventListener("click",()=>position(args.credits[0],true));
+  if(args.music.length)block(music,"music",...args.music,"Background music","Jump to music start")
+    .addEventListener("click",()=>position(args.music[0],true));
+  for(const clip of args.imports){
+    const name=clip.track==="voice"?"Imported voice":"Imported captions";
+    const track=row(clip.track==="voice"?"In voice":"In captions","");
+    const el=block(track,"imported",clip.start,clip.end,name,
+      name+(clip.outside?" starts after the last scene":clip.estimated?" · duration estimated until render":"")+" · drag to move");
+    el.setAttribute("aria-label",name+"; left and right arrows move it by a quarter second");
+    el.setAttribute("aria-invalid",String(clip.outside));
+    el.style.minWidth="10px";
+    const clamp=time=>Math.max(0,Math.min(Math.min(75,Math.max(0,args.story_duration-.01)),time));
+    const move=time=>action("move-track",{track:clip.track,seconds:clamp(time)});
+    let gesture=null;
+    el.addEventListener("pointerdown",ev=>{
+      if(ev.button!==0)return;
+      gesture={x:ev.clientX,sc:viewport.scrollLeft};
+      el.setPointerCapture(ev.pointerId);
+    });
+    const delta=ev=>(ev.clientX-gesture.x+viewport.scrollLeft-gesture.sc)/Math.max(1,track.clientWidth)*args.duration;
+    el.addEventListener("pointermove",ev=>{
+      if(!gesture)return;
+      if(ev.clientX>viewport.clientWidth-25)viewport.scrollLeft+=15;
+      if(ev.clientX<88)viewport.scrollLeft-=15;
+      el.style.left=pct(clamp(clip.start+delta(ev)));
+    });
+    el.addEventListener("pointerup",ev=>{
+      if(!gesture)return;
+      const shift=delta(ev);gesture=null;
+      if(Math.abs(shift)>.009)move(clip.start+shift);
+      else position(clip.start,true);
+    });
+    el.addEventListener("pointercancel",()=>{gesture=null;el.style.left=pct(clip.start);});
+    el.addEventListener("keydown",ev=>{
+      if(!["ArrowLeft","ArrowRight"].includes(ev.key))return;
+      ev.preventDefault();move(clip.offset+(ev.key==="ArrowRight"?.25:-.25));
+    });
+    el.addEventListener("click",ev=>{if(ev.detail===0)position(clip.start,true);});
+  }
+  needle=document.createElement("div");needle.className="needle";layout.append(needle);
+  seek.max=args.duration;
+  $("status").textContent=(args.exact?"Rendered timing":"Estimated until render")+" · Drag scenes to reorder";
+  $("zoomout").disabled=zoom===1;$("zoomin").disabled=zoom===4;
+  position(current,false);viewport.scrollLeft=oldScroll;
+  if(focus)shots.find(s=>s.dataset.scene===focus)?.focus({preventScroll:true});
+  send("streamlit:setFrameHeight",{height:document.body.scrollHeight+3});
+}
+layout.addEventListener("pointermove",ev=>{
+  if(!dragging||ev.pointerId!==dragging.pointer)return;
+  const d=dragging;
+  if(!d.moved && Math.abs(ev.clientX-d.x)<7)return;
+  d.moved=true;d.el.classList.add("active");
+  if(ev.clientX>viewport.clientWidth-30)viewport.scrollLeft+=16;
+  if(ev.clientX<85)viewport.scrollLeft-=16;
+  let next=0;
+  for(const [i,shot] of shots.entries()){
+    shot.classList.remove("drop-left","drop-right");
+    if(i===d.i)continue;
+    const r=shot.getBoundingClientRect();
+    if(ev.clientX>r.left+r.width/2)next++;
+  }
+  d.next=next;
+  if(next!==d.i)shots[next]?.classList.add(next<d.i?"drop-left":"drop-right");
+});
+function endDrag(ev,commit){
+  const d=dragging;if(!d||d.pointer!==ev.pointerId)return;
+  dragging=null;d.el.classList.remove("active");shots.forEach(s=>s.classList.remove("drop-left","drop-right"));
+  if(d.moved){
+    suppressClick=true;setTimeout(()=>{suppressClick=false;},0);
+    if(commit)order(d.scene,d.next);
+  }
+}
+layout.addEventListener("pointerup",ev=>endDrag(ev,true));
+layout.addEventListener("pointercancel",ev=>endDrag(ev,false));
+window.addEventListener("message",ev=>{
+  if(ev.source!==window.parent||ev.origin!==location.origin)return;
+  if(ev.data?.type==="ezprop:creator-time"){
+    if(args?.preview&&!scrub&&Number.isFinite(ev.data.seconds))position(ev.data.seconds,false);
+    return;
+  }
+  if(ev.data?.type!=="streamlit:render")return;
+  const previous=args;
+  args=ev.data.args;
+  if(!args.preview||!previous?.preview)current=args.playhead;
+  dragging=null;draw();
+});
+window.addEventListener("resize",draw);
+$("zoomout").onclick=()=>{zoom=Math.max(1,zoom/2);draw();};$("zoomin").onclick=()=>{zoom=Math.min(4,zoom*2);draw();};
+$("fit").onclick=()=>{zoom=1;draw();};
+seek.addEventListener("pointerdown",()=>{scrub=true;});
+seek.addEventListener("pointerup",()=>{scrub=false;});
+seek.addEventListener("pointercancel",()=>{scrub=false;});
+seek.addEventListener("input",()=>position(Number(seek.value),false));
+seek.addEventListener("change",()=>{scrub=false;position(Number(seek.value),true);});
+send("streamlit:componentReady",{apiVersion:1});
+</script>
+</body>
+</html>

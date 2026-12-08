@@ -14,7 +14,7 @@ call :find_python
 if not defined PY_EXE goto failed
 set "APPROVAL=--approved-core"
 :run
-"%PY_EXE%" %PY_ARGS% "%~dp0src\setup_toolkits.py" %APPROVAL% %*
+"%PY_EXE%" %PY_ARGS% "%~dp0src\startup_updater.py" %APPROVAL% %*
 set "RESULT=%errorlevel%"
 if not "%RESULT%"=="0" if /I not "%~1"=="--check" pause
 exit /b %RESULT%

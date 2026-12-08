@@ -111,7 +111,7 @@
   font: 600 .76rem/1 var(--font-display); font-variant-numeric: tabular-nums;
 }
 .nav-count:empty {display: none;}
-.st-key-studio-navigation .st-key-nav-Settings {margin-top: auto; padding-top: 1rem;}
+.st-key-studio-navigation .st-key-nav-How-it-works {margin-top: auto; padding-top: 1rem;}
 .st-key-studio-navigation [data-testid="stElementContainer"]:has(.nav-count) {height: 0; min-height: 0; margin-top: -.15rem; overflow: visible; z-index: 1;}
 
 /* ---------- Buttons ----------
@@ -518,4 +518,29 @@ ol.job-track li {margin: 0; padding: 0; color: var(--text-3); font-size: .82rem;
   .snapshot-item {grid-template-columns: 6.5rem minmax(0, 1fr);}
   [class*="st-key-home-story-"] {padding-left: 6.9rem;}
   [data-testid="stRadioGroup"][data-orientation="horizontal"] [data-testid="stRadioOption"] {padding-inline: .7rem;}
+}
+
+
+/* Export safety guides are drawn by the browser only, never by the encoder. */
+.st-key-export-preview-media .ez-player::after {
+  content: "";
+  position: absolute;
+  pointer-events: none;
+  z-index: 1;
+  border: 2px dashed #f7ff93;
+  box-shadow: 0 0 0 1px #192018, 0 0 0 100vmax #17122345;
+}
+.st-key-export-preview-media .ez-player-bar,
+.st-key-export-preview-media .ez-player-toggle { z-index: 2; }
+.st-key-export-preview-media .ez-player:fullscreen::after { display: none; }
+
+/* Workflow navigation and actions remain readable when they wrap on small screens. */
+.st-key-continue-work h3 {margin: 0; font-size: 1.05rem;}
+.st-key-continue-work p {margin-bottom: 0;}
+[class*="st-key-card-source-"] h3, [class*="st-key-card-source-"] .clip-meta {overflow-wrap: anywhere;}
+.st-key-create-timeline-actions a {text-underline-offset: .18em;}
+@media (max-width: 767px) {
+  [class*="st-key-head-"] {align-content: flex-start;}
+  .st-key-studio-navigation button {min-height: 2.75rem;}
+  .nav-heading {padding-top: 1rem;}
 }
