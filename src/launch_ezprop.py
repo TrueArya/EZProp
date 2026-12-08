@@ -40,7 +40,7 @@ def is_available(port):
 
 
 def open_browser(port):
-    print(f"EzProp is ready at {url(port)}")
+    print(f"EZProp is ready at {url(port)}")
     if not webbrowser.open(url(port)):
         print("Copy the address above into your browser.")
         return 1
@@ -63,16 +63,16 @@ def main():
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
     except OSError as error:
-        print(f"EzProp couldn't start. {error}")
+        print(f"EZProp couldn't start. {error}")
         return 1
-    print("Starting EzProp…", flush=True)
+    print("Starting EZProp…", flush=True)
     for _ in range(100):
         if is_running(port):
             return open_browser(port)
         if process.poll() is not None:
             break
         time.sleep(.25)
-    print(f"EzProp didn't finish starting. To see why, open {log_path}.")
+    print(f"EZProp didn't finish starting. To see why, open {log_path}.")
     return 1
 
 

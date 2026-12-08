@@ -1,85 +1,138 @@
 <!doctype html>
 <html lang="en">
   <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="theme-color" content="#101714" />
-    <meta name="description" content="Turn long videos into captioned vertical clips, review them, and prepare a publishing queue." />
-    <title>EzProp — Clip studio</title>
-    <link rel="stylesheet" href="./styles.css" />
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#141019">
+    <title>Clip editor · EZProp</title>
+    <link rel="icon" href="/studio/favicon.svg" type="image/svg+xml">
+    <link rel="apple-touch-icon" href="/studio/apple-touch-icon.png">
+    <link rel="stylesheet" href="/studio/tokens.css">
+    <link rel="stylesheet" href="/studio/controls.css">
+    <link rel="stylesheet" href="/studio/media.css">
+    <link rel="stylesheet" href="./styles.css">
+    <script defer src="/studio/media.js"></script>
+    <script defer src="./app.js"></script>
   </head>
   <body>
-    <div class="app-shell">
-      <aside class="sidebar">
-        <a class="brand" href="/" aria-label="EzProp home">
-          <span class="brand-icon"><svg viewBox="0 0 40 40" aria-hidden="true"><rect x="3" y="3" width="34" height="34" rx="11" fill="currentColor"/><path d="M16 12.8c0-.8.9-1.3 1.6-.8l11.2 7.1a1.1 1.1 0 0 1 0 1.8l-11.2 7.1c-.7.5-1.6 0-1.6-.8V12.8Z" fill="#101714"/></svg></span>
-          <span class="brand-name">Ez<span>Prop</span></span>
-        </a>
-        <div class="workspace-label">WORKSPACE</div>
-        <nav class="main-nav" aria-label="Workspace">
-          <a class="nav-link active" href="#workbench"><span class="nav-icon">◫</span>Workbench</a>
-          <a class="nav-link" href="#review"><span class="nav-icon">▣</span>Clip review<span class="nav-count" id="nav-review-count">5</span></a>
-          <a class="nav-link" href="#queue"><span class="nav-icon">≡</span>Publishing queue</a>
-        </nav>
-        <div class="sidebar-rule"></div>
-        <div class="workspace-label">YOUR PROJECTS</div>
-        <button class="project-link selected" id="sample-project"><span class="project-dot"></span><span class="project-name">Rice University, 1962</span><span class="project-menu">···</span></button>
-        <button class="project-link" id="new-project"><span class="project-plus">＋</span>New video</button>
-        <div class="sidebar-bottom">
-          <div class="plan-card"><div class="plan-top"><span class="plan-mark">✳</span><span>CLIP STUDIO</span></div><strong>Make every second count.</strong><p>A focused workspace for finding the moments worth sharing.</p></div>
-          <div class="profile-row"><span class="avatar">A</span><span class="profile-copy"><strong>Workspace</strong><small>Private demo</small></span><span class="profile-more">···</span></div>
-        </div>
-      </aside>
+    <header class="bar">
+      <a class="brand" href="/" aria-label="EZProp studio"><img src="/studio/mark.svg" alt="" width="30" height="30">EZProp</a>
+      <div class="bar-tools" id="bar-tools" hidden>
+        <label class="preview-volume"><input class="ez-range" type="range" min="0" max="100" aria-label="Preview volume"><output></output></label>
+        <label class="ez-button is-quiet" for="video-file">Change video</label>
+      </div>
+      <a class="ez-button is-quiet" href="/">Back to studio</a>
+    </header>
+    <input class="file" id="video-file" type="file" accept="video/mp4,video/webm,video/quicktime" aria-label="Choose a video">
 
-      <main class="main-content" id="top">
-        <header class="topbar">
-          <div class="breadcrumbs"><span>Workspace</span><span class="crumb-slash">/</span><strong id="breadcrumb-project">Rice University, 1962</strong></div>
-          <div class="topbar-actions"><span class="demo-pill"><span class="online-dot"></span>Sample project</span><button class="icon-button" id="help-button" aria-label="About this demo">?</button><span class="avatar top-avatar">A</span></div>
-        </header>
+    <main>
+      <section class="welcome" id="welcome">
+        <h1>Cut a clip by hand</h1>
+        <label class="drop" for="video-file">
+          <svg class="drop-art" viewBox="0 0 200 92" aria-hidden="true">
+            <rect class="cell" x="4" y="20" width="36" height="52" rx="7"/><rect class="cell" x="160" y="20" width="36" height="52" rx="7"/>
+            <g class="kept"><rect x="44" y="20" width="112" height="52" rx="7"/><path d="M93 36.500v19l16-9.500z"/></g>
+            <path class="blade" d="M42 8v76M158 8v76"/>
+          </svg>
+          <strong>Drop a video here, or browse</strong>
+          <span>MP4, WebM or MOV up to 2 GB. It stays in this browser.</span>
+        </label>
+        <button class="ez-button is-quiet" id="open-sample" type="button">Try the sample video</button>
+      </section>
 
-        <div class="content-wrap" id="workbench">
-          <section class="page-heading">
-            <div><div class="eyebrow"><span class="eyebrow-line"></span>THE SHORT-FORM WORKBENCH</div><h1>Find the moment.<br /><span>Make it move.</span></h1><p class="heading-copy">Turn a long video into a handful of sharp, captioned clips — ready for your review.</p></div>
-            <button class="button button-primary add-video" id="add-video"><span class="button-plus">＋</span> Add a video</button>
-          </section>
-
-          <section class="stat-row" aria-label="Project summary">
-            <div class="stat-card"><span class="stat-symbol mint">◧</span><div><strong id="stat-clips">05</strong><span>clip ideas</span></div><small>9:16 format</small></div>
-            <div class="stat-card"><span class="stat-symbol green">✓</span><div><strong id="stat-approved">01</strong><span>approved</span></div><small>ready to queue</small></div>
-            <div class="stat-card"><span class="stat-symbol gray">−</span><div><strong id="stat-skipped">01</strong><span>skipped</span></div><small>out of the way</small></div>
-            <div class="stat-card source-stat"><span class="stat-symbol coral">◷</span><div><strong id="source-duration">17:47</strong><span>source length</span></div><small id="source-stat-label">Rice address · 1962</small></div>
-          </section>
-
-          <section class="source-panel panel" id="source-panel">
-            <div class="panel-heading"><div><div class="section-kicker">01 <span>·</span> SOURCE VIDEO</div><h2 id="source-title">Rice University, 1962</h2></div><button class="text-button" id="choose-video">Change source <span class="text-arrow">↗</span></button></div>
-            <div class="source-content" id="demo-source-content">
-              <div class="source-cover"><div class="cover-grid"></div><div class="cover-orbit orbit-one"></div><div class="cover-orbit orbit-two"></div><div class="cover-content"><span class="cover-eyebrow"><span class="cover-dot"></span> SAMPLE RUN · NASA ARCHIVE</span><div class="cover-title">We choose<br />to go to the <em>moon.</em></div><div class="cover-meta"><span>JOHN F. KENNEDY</span><span class="cover-divider"></span><span>RICE UNIVERSITY</span></div></div><div class="cover-duration">17:47</div><div class="cover-play">▶</div></div>
-              <div class="source-details"><div class="source-detail-top"><span class="file-icon">▤</span><div><strong>Rice-University-1962.mp4</strong><span>MP4 video <i>·</i> 17 min 47 sec</span></div><span class="source-check">✓</span></div><div class="source-progress"><span></span></div><div class="source-note"><span class="note-dot"></span><span>Five strong moments found across the speech.</span></div><a class="source-link" href="https://commons.wikimedia.org/wiki/File:President_Kennedy_speech_on_the_space_effort_at_Rice_University,_September_12,_1962.ogv" target="_blank" rel="noreferrer">About this public-domain recording <span>↗</span></a></div>
+      <section class="workspace" id="workspace" hidden>
+        <div class="desk" id="desk">
+          <h1 class="source-name" id="source-name"></h1>
+          <div class="stage" id="stage"><video id="source" playsinline></video><div class="stage-crop"></div></div>
+          <div class="transport">
+            <button class="play" id="play" type="button" aria-label="Play"></button>
+            <span class="clock"><b id="now">0:00.0</b> / <span id="length">0:00</span></span>
+            <button class="ez-button" id="play-cut" type="button">Play the clip</button>
+            <span class="transport-marks">
+              <button class="ez-button is-quiet" id="mark-start" type="button">Start here<kbd>I</kbd></button>
+              <button class="ez-button is-quiet" id="mark-end" type="button">End here<kbd>O</kbd></button>
+            </span>
+          </div>
+          <div class="overview" id="overview">
+            <input class="ez-range" id="scrub" type="range" min="0" step="0.1" value="0" aria-label="Position in the video">
+            <i id="overview-cut"></i>
+          </div>
+          <div class="strip" id="strip">
+            <canvas id="frames"></canvas>
+            <div class="cut" id="cut">
+              <div class="handle is-start" id="handle-start" role="slider" tabindex="0" aria-label="Clip start"></div>
+              <div class="handle is-end" id="handle-end" role="slider" tabindex="0" aria-label="Clip end"></div>
             </div>
-            <div class="upload-content hidden" id="upload-content">
-              <label class="drop-zone" for="video-file"><span class="upload-symbol">↥</span><strong>Drop a video here or <u>browse files</u></strong><small>MP4 or WebM · Your video stays in this browser</small><input id="video-file" type="file" accept="video/mp4,video/webm,video/quicktime" /></label>
-              <div class="manual-editor hidden" id="manual-editor"><div class="manual-preview-wrap"><video id="source-player" controls playsinline></video></div><div class="manual-controls"><div class="manual-title"><span class="success-tick">✓</span><div><strong id="uploaded-name">Your video</strong><small id="uploaded-meta">Ready in this browser</small></div></div><div class="range-grid"><label>START <input id="clip-start" type="number" min="0" step="0.1" value="0" /></label><label>END <input id="clip-end" type="number" min="1" step="0.1" value="15" /></label></div><label class="caption-label" for="clip-caption">CAPTION ON CLIP</label><textarea id="clip-caption" rows="2" maxlength="120" placeholder="Add a short caption for your clip"></textarea><button class="button button-primary create-clip" id="create-clip">Create vertical clip</button><p class="browser-note">Your clip is cropped to 9:16 and exported as a WebM video in this browser.</p></div></div>
-            </div>
-          </section>
-
-          <section class="review-section" id="review">
-            <div class="section-heading"><div><div class="section-kicker">02 <span>·</span> MOMENT REVIEW</div><h2>Your clip ideas <span class="count-chip" id="clip-count-chip">5</span></h2><p>Watch each moment, tune the post copy, then approve or skip.</p></div><div class="review-tools"><span class="ranking-label"><span>✳</span> RANKED BY MOMENT</span><button class="sort-button" id="sort-button">Strongest first <span>⌄</span></button></div></div>
-            <div class="clip-grid" id="clip-grid"></div>
-          </section>
-
-          <section class="queue-section panel" id="queue">
-            <div class="queue-header"><div><div class="section-kicker">03 <span>·</span> PUBLISHING QUEUE</div><h2>Ready when you are</h2><p>Approved clips, arranged by destination.</p></div><div class="queue-badge"><span class="queue-live-dot"></span>DRY RUN</div></div>
-            <div class="destination-row"><span class="destination-label">SEND TO</span><label class="destination-option"><input type="checkbox" value="shorts" checked /><span class="destination-logo youtube">▶</span>YouTube Shorts</label><label class="destination-option"><input type="checkbox" value="reels" checked /><span class="destination-logo instagram">◎</span>Instagram Reels</label><label class="destination-option"><input type="checkbox" value="tiktok" checked /><span class="destination-logo tiktok">♪</span>TikTok</label></div>
-            <div class="queue-empty hidden" id="queue-empty"><span>⌁</span><strong>No clips in the queue yet.</strong><small>Approve a clip and choose where it should go.</small></div>
-            <div class="queue-table-wrap"><table class="queue-table"><thead><tr><th>CLIP</th><th>DESTINATION</th><th>POST COPY</th><th>STATUS</th></tr></thead><tbody id="queue-body"></tbody></table></div>
-            <div class="queue-footer"><span><span class="lock-icon">▣</span> Nothing is published. This queue is a local dry run.</span><button class="button button-outline" id="download-queue">Download queue CSV <span>↓</span></button></div>
-          </section>
-          <footer class="page-footer"><span>CLIP STUDIO <b>·</b> A EzProp workspace</span><button id="reset-demo">Reset sample project</button></footer>
+            <div class="playhead" id="playhead"></div>
+          </div>
+          <div class="ruler" id="ruler" aria-hidden="true"></div>
         </div>
-      </main>
-    </div>
-    <div class="toast" id="toast" role="status" aria-live="polite"></div>
-    <dialog class="about-dialog" id="about-dialog"><form method="dialog"><button class="dialog-close" aria-label="Close">×</button></form><div class="dialog-mark">✳</div><div class="section-kicker">ABOUT THIS SITE</div><h2>EzProp, in your browser.</h2><p>The sample project shows five ranked moments from a public-domain Kennedy speech. Add your own video to create a manual 9:16 excerpt, then review clips and build a dry-run queue. Uploaded video is processed locally in this browser.</p><p class="dialog-note">Automatic transcription and AI ranking remain part of the local Python app. This Site does not publish or upload your clips.</p></dialog>
-    <script src="./app.js"></script>
+
+        <aside class="output">
+          <canvas id="preview" width="720" height="1280" role="img" aria-label="Vertical clip preview"></canvas>
+          <form id="cut-form" novalidate>
+            <fieldset id="cut-fields">
+              <div class="times">
+                <label class="ez-field">Start<input id="clip-start" inputmode="decimal" autocomplete="off"></label>
+                <label class="ez-field">End<input id="clip-end" inputmode="decimal" autocomplete="off"></label>
+                <p class="cut-length"><b id="cut-length"></b>10 to 30 seconds</p>
+              </div>
+              <label class="ez-field">Caption<textarea id="clip-caption" rows="3" maxlength="120" aria-describedby="cut-problem"></textarea></label>
+            </fieldset>
+            <p class="problem" id="cut-problem" role="alert"></p>
+            <button class="ez-button is-primary" id="create-clip">Create vertical clip</button>
+            <div class="rendering" id="rendering" hidden>
+              <p role="status">Recording in real time. Keep this tab in front.</p>
+              <div class="rendering-track"><i id="rendered"></i></div>
+              <button class="ez-button is-quiet" id="cancel" type="button">Cancel</button>
+            </div>
+          </form>
+        </aside>
+      </section>
+
+      <section class="clips" id="clips" hidden>
+        <h2>Your clips</h2>
+        <p class="note">Clips stay in this tab until you download them.</p>
+        <div class="clip-grid" id="clip-grid"></div>
+      </section>
+
+      <section class="posting" id="posting" hidden>
+        <div class="posting-head">
+          <h2>Posting list</h2>
+          <button class="ez-button" id="download-queue" type="button">Download CSV</button>
+        </div>
+        <fieldset class="destinations" id="destinations"><legend>Post to</legend></fieldset>
+        <ul class="posting-list" id="posting-list"></ul>
+      </section>
+    </main>
+
+    <div class="drop-veil" id="drop-veil" aria-hidden="true"><strong>Drop to open</strong></div>
+    <div class="toast" id="toast" role="status"></div>
+
+    <template id="clip-template">
+      <article class="clip">
+        <div class="ez-player">
+          <video playsinline preload="metadata"></video>
+          <button type="button" class="ez-player-toggle"></button>
+          <div class="ez-player-bar">
+            <input class="ez-range" type="range" min="0" max="1000" value="0">
+            <span class="ez-player-time">0:00</span>
+            <button type="button" class="ez-player-mute" aria-label="Mute"></button>
+            <button type="button" class="ez-player-full" aria-label="Full screen"></button>
+          </div>
+        </div>
+        <div class="clip-body">
+          <h3></h3>
+          <p class="clip-source"></p>
+          <p class="clip-time"></p>
+          <label class="ez-field">Post copy<textarea rows="4" maxlength="500"></textarea></label>
+          <div class="clip-choice">
+            <button class="ez-button is-approve" type="button" data-decision="Approved" aria-pressed="false">Approve</button>
+            <button class="ez-button is-reject" type="button" data-decision="Rejected" aria-pressed="false">Reject</button>
+          </div>
+          <a class="ez-button">Download clip</a>
+        </div>
+      </article>
+    </template>
   </body>
 </html>

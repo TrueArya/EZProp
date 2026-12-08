@@ -8,10 +8,27 @@ runOnSave = true
 [browser]
 gatherUsageStats = false
 
+[client]
+toolbarMode = "minimal"
+
+# Keep in step with studio/tokens.css, which styles everything Streamlit's theme can't reach.
 [theme]
 base = "dark"
-primaryColor = "#75E2BF"
-backgroundColor = "#10151B"
-secondaryBackgroundColor = "#1A232D"
-textColor = "#EBF0F6"
-font = "sans serif"
+primaryColor = "#FFC4A3"
+backgroundColor = "#141019"
+secondaryBackgroundColor = "#1B1622"
+textColor = "#F3EEF7"
+borderColor = "#443A52"
+linkColor = "#CDBDF8"
+redColor = "#F7AEBE"
+orangeColor = "#FFC4A3"
+yellowColor = "#F4DFA6"
+greenColor = "#A5E5CA"
+violetColor = "#CDBDF8"
+font = "'Segoe UI Variable Text', 'Segoe UI', sans-serif"
+headingFont = "Bahnschrift, 'DIN Alternate', 'Segoe UI', sans-serif"
+baseRadius = "12px"
+buttonRadius = "12px"
+
+[theme.sidebar]
+backgroundColor = "#110D16"

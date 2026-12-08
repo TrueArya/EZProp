@@ -9,6 +9,65 @@ from feeds import FEEDS, collect_feeds, group_stories, parse_feed, recording_lin
 
 
 class FeedTest(unittest.TestCase):
+    def test_top_stories_balance_freshness_engagement_and_specific_developments(self):
+        from dataclasses import replace
+        from datetime import datetime, timedelta, timezone
+        from feeds import rank_stories
+
+        now = datetime(2026, 12, 8, tzinfo=timezone.utc)
+        quiet = Story("Council schedule announced", "https://example.org/a", "News", "Local", now)
+        viral = replace(quiet, url="https://example.org/b", title="New footage shows the vote",
+                        view_count=250_000, like_count=10_000, related=(("Other", "https://example.net/b"),))
+        hype = replace(quiet, url="https://example.org/c", title="AMAZING! SHOCKING! UNBELIEVABLE!")
+        old = replace(viral, url="https://example.org/d", published=now - timedelta(days=90),
+                      view_count=20_000_000)
+        self.assertEqual(rank_stories([quiet, hype, old, viral], now=now)[0], viral)
+        self.assertLess(rank_stories([viral, old, quiet], now=now).index(quiet), 2)
+        self.assertEqual(rank_stories([old, quiet], now=now, order="Most viewed")[0], old)
+        self.assertEqual(rank_stories([viral, quiet], now=now, query=("council", "schedule"))[0], quiet)
+
+    def test_discovery_metrics_return_while_request_is_pending_and_reuse_result(self):
+        from threading import Event
+        from feeds import DiscoveryMetrics
+
+        go = Event()
+        story = Story("Video", "https://example.org/story", "News", "Local", None,
+                      "https://www.youtube.com/watch?v=aBcDeFg1234")
+        lookup = DiscoveryMetrics()
+        def fetch(_):
+            go.wait(3)
+            return {"view_count": 4242, "like_count": 0}
+        try:
+            with patch("feeds.add_engagement_counts", side_effect=fetch) as fetcher:
+                ids = lookup.start([story, story])
+                self.assertEqual(lookup.snapshot(ids), ({}, True))
+                go.set()
+                lookup.entries["aBcDeFg1234"][1].result(timeout=2)
+                self.assertEqual(lookup.snapshot(ids), ({"aBcDeFg1234": {"view_count": 4242, "like_count": 0}}, False))
+                self.assertEqual(lookup.start([story]), ids)
+                fetcher.assert_called_once()
+        finally:
+            go.set()
+            lookup.executor.shutdown()
+
+    def test_article_keeps_its_own_post_date_when_a_video_has_a_different_date(self):
+        from feeds import with_video_metrics
+        article = Story("Coverage", "https://example.org/a", "News", "Local", None,
+                        "https://www.youtube.com/watch?v=aBcDeFg1234", view_count=8)
+        merged = with_video_metrics(article, {"post_date": "2026-12-08", "like_count": 0})
+        self.assertIsNone(merged.published)
+        self.assertEqual((merged.view_count, merged.like_count), (8, 0))
+
+    def test_reported_article_metrics_do_not_invent_counts_or_use_updated_as_posted_date(self):
+        payload = b"""<feed xmlns="http://www.w3.org/2005/Atom" xmlns:media="http://search.yahoo.com/mrss/">
+        <entry><title>Coverage</title><link href="https://example.org/story"/>
+        <updated>2026-12-08</updated><media:statistics views="120" likes="0"/></entry>
+        <entry><title>No stats</title><link href="https://example.org/no-stats"/></entry></feed>"""
+        first, second = parse_feed(payload, "News", "Local", "https://example.org/")
+        self.assertIsNone(first.published)
+        self.assertEqual((first.view_count, first.like_count), (120, 0))
+        self.assertEqual((second.view_count, second.like_count), (None, None))
+
     def test_combines_related_stories_and_retains_recording(self):
         rss = b"""<rss><channel><item><title>First telescope images released</title>
         <link>https://news.example/story</link><pubDate>Sun, 06 Dec 2026 16:00:00 GMT</pubDate>

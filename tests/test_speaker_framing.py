@@ -2,7 +2,7 @@ import unittest
 
 import numpy as np
 
-from speaker_framing import SAMPLE_FPS, Face, face_tracks, picture_band, speaker_cuts
+from speaker_framing import SAMPLE_FPS, Face, crop_needs_wide, face_tracks, picture_band, speaker_cuts
 
 
 class SpeakerFramingTest(unittest.TestCase):
@@ -28,6 +28,26 @@ class SpeakerFramingTest(unittest.TestCase):
             for index in range(frames)
         ])
         self.assertEqual(speaker_cuts(tracks, frames, np.zeros(frames, dtype=bool)), [])
+
+    def test_widens_when_speaker_is_outside_crop_at_opening(self):
+        frames = [[Face(0.85, 0.42, 0.22, 0)]] * SAMPLE_FPS
+        frames += [[Face(0.50, 0.42, 0.22, 0)]] * (3 * SAMPLE_FPS)
+        self.assertTrue(crop_needs_wide(frames, 16 / 9, 9 / 16, ()))
+
+    def test_widens_for_a_sustained_wide_shot_even_with_center_face(self):
+        group = [Face(0.22, 0.48, 0.10, 0), Face(0.50, 0.48, 0.10, 0),
+                 Face(0.78, 0.48, 0.10, 0)]
+        self.assertTrue(crop_needs_wide([group] * SAMPLE_FPS, 16 / 9, 9 / 16, ()))
+
+    def test_keeps_stable_closeup_after_a_brief_detection_gap(self):
+        frames = [[Face(0.48, 0.42, 0.25, 0)]] * SAMPLE_FPS + [[]] * 4
+        self.assertFalse(crop_needs_wide(frames, 16 / 9, 9 / 16, ()))
+
+    def test_widens_when_the_planned_crop_loses_the_face(self):
+        target = Face(0.25, 0.45, 0.15, 0)
+        frames = [[Face(0.70, 0.46, 0.17, 0)]] * SAMPLE_FPS
+        self.assertTrue(crop_needs_wide(frames, 16 / 9, 9 / 16, [(0, 0)], [target],
+                                       fraction=0.55))
 
     def test_uses_the_picture_band_instead_of_sparse_chat_above_it(self):
         rows = np.zeros((3, 100))

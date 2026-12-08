@@ -16,7 +16,7 @@ import requests
 from dotenv import load_dotenv
 
 from speaker_diarization import SAMPLE_RATE, detect_speaker_turns
-from speaker_framing import Framing, center_crop, plan_framing
+from speaker_framing import Framing, center_crop, fit_full_source, plan_framing
 
 ROOT = Path(__file__).resolve().parents[1]
 load_dotenv(ROOT / ".env")
@@ -24,8 +24,10 @@ DATA = ROOT / Path(os.getenv("EZPROP_DATA") or "data").expanduser() / "projects"
 FPS = 30
 MP4_INPUT = ("-protocol_whitelist", "file", "-f", "mov", "-enable_drefs", "0")
 RENDER_VERSION = 6
+AUTO_FRAMING_VERSION = 2
 SPEAKER_CAPTION_VERSION = 4
-RANKING_CHECKPOINT_VERSION = 2
+RANKING_CHECKPOINT_VERSION = 4
+CONTEXT_MARGIN_FRAMES = 3 * FPS
 RANKING_BATCH_WINDOWS = 36
 RANKING_SECTION_BYTES = 6000
 RESOLUTIONS = {"720 × 1280": (720, 1280), "1080 × 1920": (1080, 1920)}
@@ -61,6 +63,11 @@ class ExportSettings:
     speaker_colors: bool = False
     first_speaker_color: str = "#FF7575"
     second_speaker_color: str = "#74B7FF"
+    auto_speaker_colors: bool = False
+
+    @property
+    def speaker_color_mode(self):
+        return "Auto-detect" if self.auto_speaker_colors else "On" if self.speaker_colors else "Off"
 
     @classmethod
     def from_saved(cls, export):
@@ -277,10 +284,8 @@ def picks_schema(fields, allowed_ids, limit):
         for definition in properties.values():
             if definition["type"] == "string":
                 definition["maxLength"] = 180
-        if "required_context" in properties:
-            properties["required_context"] = {
-                "type": "array", "maxItems": 3, "items": {"type": "string", "maxLength": 180},
-            }
+        if "context_ids" in properties:
+            properties["context_ids"] = {**properties["context_ids"], "maxItems": 3}
     return {
         "type": "object", "additionalProperties": False, "required": ["picks"],
         "properties": {"picks": picks},
@@ -335,11 +340,22 @@ def llm(prompt, schema):
     return json.loads(content)["picks"]
 
 
+def duration_margin(seconds):
+    """Allow 10% beyond a requested bound, with a three-second cap."""
+    return min(3 * FPS, seconds * FPS // 10)
+
+
+def clip_length_bounds(settings):
+    return (settings.minimum * FPS - duration_margin(settings.minimum),
+            settings.maximum * FPS + duration_margin(settings.maximum))
+
+
 def candidate_windows(rows, duration, settings=ClipSettings()):
     duration_frames = math.floor(duration * FPS)
     end_frames = [min(duration_frames, math.ceil((end + 0.14) * FPS)) for _, end, _ in rows]
     complete = [text.rstrip('\"”’').endswith((".", "!", "?")) for _, _, text in rows]
     minimum, maximum = settings.minimum * FPS, settings.maximum * FPS
+    lower, upper = clip_length_bounds(settings)
     preferred = (minimum + maximum - 2 * FPS) / 2
     windows = []
     for first, (begin, _, _) in enumerate(rows):
@@ -347,13 +363,14 @@ def candidate_windows(rows, duration, settings=ClipSettings()):
         choices = []
         for last in range(first, len(rows)):
             end = end_frames[last]
-            if end - start > maximum:
+            if end - start > upper:
                 break
-            if end - start >= minimum:
+            if end > start and end - start >= lower:
                 choices.append((last, end))
         if not choices:
             continue
         last, end = min(choices, key=lambda item: (
+            not minimum <= item[1] - start <= maximum,
             not complete[item[0]], abs(item[1] - start - preferred),
         ))
         windows.append({
@@ -362,6 +379,30 @@ def candidate_windows(rows, duration, settings=ClipSettings()):
             "first_sentence": first, "last_sentence": last,
         })
     return windows
+
+
+def cut_with_context(window, rows, context_ids, duration, settings):
+    """Return a cut that physically includes verified context, or no cut."""
+    if (not isinstance(context_ids, list) or len(context_ids) > 3
+            or not all(type(n) is int and 1 <= n <= len(rows) for n in context_ids)):
+        return None
+    first, last = window["first_sentence"], window["last_sentence"]
+    left = min((first, *(n - 1 for n in context_ids)))
+    right = max((last, *(n - 1 for n in context_ids)))
+    if (left, right) == (first, last):
+        return window
+    source_end = math.floor(duration * FPS)
+    start = min(window["start"], max(0, math.floor((rows[left][0] - 0.1) * FPS)))
+    tail = max(row[1] for row in rows[left:right + 1])
+    if math.floor(tail * FPS) > source_end:
+        return None
+    end = max(window["end"], min(source_end, math.ceil((tail + 0.14) * FPS)))
+    added = window["start"] - start + end - window["end"]
+    lower, upper = clip_length_bounds(settings)
+    if added > CONTEXT_MARGIN_FRAMES or not lower <= end - start <= upper:
+        return None
+    return {**window, "start": start, "end": end, "first_sentence": left, "last_sentence": right,
+            "excerpt": " ".join(row[2] for row in rows[left:right + 1])}
 
 
 def transcript_phrase(text):
@@ -373,16 +414,6 @@ def clips_overlap(first, second):
 
 
 def candidate_text(rows, batch, single_section):
-    if single_section:
-        # For a small set, label each exact cut so the model can review it directly.
-        lines = []
-        for window in batch:
-            first, last = window["first_sentence"], window["last_sentence"]
-            before = rows[first - 1][2][-250:] if first else ""
-            after = rows[last + 1][2][:250] if last + 1 < len(rows) else ""
-            lines.append(f"{window['id']} | Before: {before} | Cut: {window['excerpt']} | After: {after}")
-        return "Only the text labeled Cut is inside each proposed cut.", "\n".join(lines)
-
     first = max(0, batch[0]["first_sentence"] - 1)
     last = min(len(rows), max(w["last_sentence"] for w in batch) + 2)
     transcript = "\n".join(f"S{i + 1}: {rows[i][2]}" for i in range(first, last))
@@ -433,6 +464,16 @@ def ranking_checkpoint(path, words, duration, settings, batches):
 
 
 def rank(words, duration, report, settings=ClipSettings(), *, checkpoint=None):
+    from social_suggestions import local_cache, short_title, typical_title_words
+
+    title_words = typical_title_words(local_cache())
+    post_guidance = (
+        f"For the suggested social post, give a specific title around {title_words} words. "
+        "Use a concrete event, useful question, or key takeaway. Write a distinct caption: "
+        "lead with one accurate sentence and add a second only for needed context. "
+        "For opinions or disputed claims, name the speaker and preserve caveats in both fields. "
+        "Use only details supported by the excerpt; do not invent quotes, hashtags, or calls to action. "
+    )
     rows = sentences(words)
     windows = candidate_windows(rows, duration, settings)
     if ranking_provider() == "basic":
@@ -442,7 +483,7 @@ def rank(words, duration, report, settings=ClipSettings(), *, checkpoint=None):
             if any(clips_overlap(window, other) for other in selected):
                 continue
             excerpt = window["excerpt"]
-            selected.append({**window, "copy": excerpt, "required_context": [],
+            selected.append({**window, "copy": excerpt, "title": short_title(excerpt, title_words), "required_context": [],
                              "reason": "Basic draft selected from transcript boundaries. Review context before sharing.",
                              "presentation": {}})
             if len(selected) >= settings.count:
@@ -467,9 +508,9 @@ def rank(words, duration, report, settings=ClipSettings(), *, checkpoint=None):
         "the source offers no relevant material. " if settings.ideology else ""
     )
     fields = {"id": "integer", "reason": "string",
-              "required_context": {"type": "array", "items": {"type": "string"}}}
+              "context_ids": {"type": "array", "items": {"type": "integer"}}}
     if single_section:
-        fields.update(copy="string", **presentation)
+        fields.update(title="string", copy="string", **presentation)
     for section_index, batch in enumerate(batches):
         if saved and section_index < len(saved["sections"]):
             checked = saved["sections"][section_index]
@@ -485,40 +526,55 @@ def rank(words, duration, report, settings=ClipSettings(), *, checkpoint=None):
         by_id = {window["id"]: window for window in batch}
         boundaries, section = candidate_text(rows, batch, single_section)
         report(f"Finding moments · section {section_index + 1} of {len(batches)}")
-        picks = llm(
+        prompt = (
             f"Choose up to {limit} distinct, self-contained cuts in strongest-first order. "
             f"{boundaries} Reject overlapping cuts and cuts missing a necessary "
             "question, qualification, correction, or response. Prefer accuracy and essential context, "
             "then a strong opening, development, and payoff. Attribute speakers' claims. "
-            "Give one short reason and quote only essential wording from inside the cut in "
-            "required_context. Use an empty list if none is needed. Return fewer if warranted. "
+            "Give one short reason. For context_ids, list up to 3 essential sentence numbers "
+            "from the cut or directly adjacent: e.g. S12 becomes 12. Do not write quotes or paraphrases. "
+            "EZProp may include an adjacent sentence only if it adds at most 3 seconds and fits the length margin. "
+            "Prefer cuts that already include all essential context. If it is farther away, choose another cut. "
+            "Use [] only if no extra context needs to be highlighted. One strong cut is enough. "
             + editorial_focus
-            + ("Also give one sentence of accurate post copy and brief suggestions for hook, pacing, "
-               "and caption or framing. Leave unsupported suggestions empty. " if single_section else "")
-            + f"\n{section}",
-            picks_schema(fields, by_id, limit),
+            + (post_guidance + "Suggest a brief hook, pacing, and subtitle or framing choice. "
+               "Leave unsupported suggestions empty. " if single_section else "")
         )
+        schema = picks_schema(fields, by_id, limit)
         checked = []
-        for pick in picks[:limit]:
-            index = pick["id"]
-            reason = pick["reason"].strip()
-            if index not in by_id or index in candidates or not reason:
-                continue
-            window = by_id[index]
-            if not single_section and any(clips_overlap(window, clip) for clip in checked):
-                continue
-            context = pick.get("required_context", [])
-            if context:
-                excerpt = f" {transcript_phrase(window['excerpt'])} "
-                if not all((quote := transcript_phrase(phrase)) and f" {quote} " in excerpt for phrase in context):
+        feedback = ""
+        for attempt in range(2 if duration < 300 else 1):
+            picks = llm(prompt + feedback + f"\n{section}", schema)
+            rejected = []
+            for pick in picks[:limit]:
+                index = pick["id"]
+                reason = pick["reason"].strip()
+                if index not in by_id or index in candidates or not reason:
                     continue
-            candidates[index] = {
-                "id": index, "start": window["start"], "end": window["end"], "excerpt": window["excerpt"],
-                "reason": reason, "required_context": context,
-            }
-            checked.append(candidates[index])
-            if single_section:
-                ranking.append(pick)
+                window = by_id[index]
+                context_ids = pick.get("context_ids", [])
+                adjusted = cut_with_context(window, rows, context_ids, duration, settings)
+                if adjusted is None:
+                    first = window["first_sentence"] + 1
+                    last = window["last_sentence"] + 1
+                    rejected.append(f"Cut {index} only contains sentences {first} to {last}.")
+                    continue
+                window = adjusted
+                if not single_section and any(clips_overlap(window, clip) for clip in checked):
+                    continue
+                context = [rows[n - 1][2] for n in sorted(set(context_ids))]
+                candidates[index] = {
+                    "id": index, "start": window["start"], "end": window["end"], "excerpt": window["excerpt"],
+                    "reason": reason, "required_context": context,
+                }
+                checked.append(candidates[index])
+                if single_section:
+                    ranking.append(pick)
+            if checked or not rejected:
+                break
+            feedback = (" The previous picks cited context outside their cuts. "
+                        + " ".join(rejected[:4])
+                        + " Try just one cut ID whose sentence range includes its own context. ")
         if saved is not None:
             saved["sections"].append(checked)
             write_json(checkpoint, saved)
@@ -531,17 +587,17 @@ def rank(words, duration, report, settings=ClipSettings(), *, checkpoint=None):
         options = (clip for group in zip_longest(*shortlists) for clip in group if clip is not None)
         summaries = "\n".join(
             f"{clip['id']} | {clip['start'] / FPS:.2f}–{clip['end'] / FPS:.2f}s | {clip['reason']} | "
-            f"Opening: {clip['excerpt'][:180]} | Context: {' / '.join(clip['required_context'])}"
+            f"Excerpt: {clip['excerpt'][:320]} | Context: {' / '.join(clip['required_context'])}"
             for clip in options
         )
         ranking = llm(
             "Rank these vetted cuts by accuracy, context, and then the strength of their opening "
             f"and payoff. Choose up to {settings.count} IDs from across the recording. "
             "Exclude repeated ideas and overlapping ranges. "
-            "For each, write one accurate sentence of post copy and suggest an honest hook, pacing, "
-            "and a caption or framing choice grounded in the evidence. Attribute speakers' claims. "
+            "Suggest an honest hook, pacing, and subtitle or framing choice grounded in the evidence. "
             "Keep all required context and the exact range. Leave unsupported suggestions empty. "
-            + editorial_focus + "\n" + summaries, picks_schema({"id": "integer", "copy": "string", **presentation},
+            + post_guidance + editorial_focus + "\n" + summaries,
+            picks_schema({"id": "integer", "title": "string", "copy": "string", **presentation},
                                       candidates, settings.count),
         )
     selected = []
@@ -551,6 +607,8 @@ def rank(words, duration, report, settings=ClipSettings(), *, checkpoint=None):
         if candidate and copy and not any(clips_overlap(candidate, other) for other in selected):
             selected.append({
                 **candidate, "copy": copy,
+                "title": (" ".join(choice.get("title", "").split())[:100].strip()
+                          or short_title(copy, title_words)),
                 "presentation": {field: choice.get(field, "").strip() for field in presentation},
             })
         if len(selected) == settings.count:
@@ -578,6 +636,30 @@ def caption_speaker(left, right, turns):
         left, speaker = boundary, next_speaker
     winner = max(coverage, key=coverage.get, default=None)
     return winner if winner is not None and duration > 0 and coverage[winner] >= duration * 0.60 else None
+
+
+def auto_caption_turns(words, start, end, turns):
+    """Use two colors only when two voices have substantial, timed words."""
+    if len({speaker for _, speaker in turns if speaker is not None}) != 2:
+        return ()
+    spoken = 0.0
+    durations = {}
+    counts = {}
+    for left, right, text in words:
+        left, right = max(left, start), min(right, end)
+        if not text or right <= left:
+            continue
+        span = right - left
+        spoken += span
+        if (speaker := caption_speaker(left - start, right - start, turns)) is not None:
+            durations[speaker] = durations.get(speaker, 0.0) + span
+            counts[speaker] = counts.get(speaker, 0) + 1
+    matched = sum(durations.values())
+    if (len(durations) != 2 or not spoken or matched < spoken * 0.60
+            or any(counts[speaker] < 2 or span < max(0.4, matched * 0.10)
+                   for speaker, span in durations.items())):
+        return ()
+    return turns
 
 
 def caption_cues(words, start, end, speaker_turns=()):
@@ -614,7 +696,12 @@ def active_speaker_color(color):
 
 
 def animated_captions(words, start, end, settings=ExportSettings(), speaker_turns=(), *, canvas=(720, 1280)):
-    groups = list(caption_cues(words, start, end, speaker_turns if settings.speaker_colors else ()))
+    mode = settings.speaker_color_mode
+    if mode == "Auto-detect":
+        speaker_turns = auto_caption_turns(words, start, end, speaker_turns)
+    elif mode == "Off":
+        speaker_turns = ()
+    groups = list(caption_cues(words, start, end, speaker_turns))
     events = []
     highlight = ass_color(settings.highlight_color)
     speaker_colors = {
@@ -643,7 +730,7 @@ def animated_captions(words, start, end, settings=ExportSettings(), speaker_turn
                 reset_color = speaker_style or r"{\1c}"
                 caption[index] = rf"{{\1c&H{active_color}&}}" + caption[index] + reset_color
                 pop = ""
-                if index == 0 and not settings.speaker_colors:
+                if index == 0 and (mode == "Off" or (mode == "Auto-detect" and not speaker_turns)):
                     animation_ms = min(155, (highlight_end - begin) * 10)
                     peak_ms = animation_ms // 2
                     pop = (
@@ -672,11 +759,16 @@ def clip_file(project, clip_id):
 
 def render_marker(settings):
     export = asdict(settings)
-    if not settings.captions or not settings.speaker_colors:
+    uses_speakers = settings.captions and settings.speaker_color_mode != "Off"
+    if not (uses_speakers and settings.auto_speaker_colors):
+        del export["auto_speaker_colors"]
+    if not uses_speakers:
         for key in ("speaker_colors", "first_speaker_color", "second_speaker_color"):
             del export[key]
     marker = {"version": RENDER_VERSION, "export": export}
-    if settings.captions and settings.speaker_colors:
+    if settings.framing == "Auto speaker tracking":
+        marker["auto_framing_version"] = AUTO_FRAMING_VERSION
+    if uses_speakers:
         marker["speaker_caption_version"] = SPEAKER_CAPTION_VERSION
     return marker
 
@@ -723,22 +815,26 @@ def encode_clip(source, clip, words, work, settings, *, size=None, framing=None,
     if settings.framing == "Center crop":
         framing = Framing(center_crop(width, height))
     elif settings.framing == "Fit full source":
-        framing = Framing(
-            f"scale={width}:{height}:force_original_aspect_ratio=decrease:"
-            f"force_divisible_by=2:reset_sar=1,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,fps={FPS}"
-        )
+        framing = Framing(fit_full_source(width, height))
     # A relative subtitle path avoids FFmpeg filter escaping on Windows.
     filters = f"{framing.video_filter},tpad=stop_mode=clone:stop_duration=0.1"
     if settings.captions:
         speaker_turns = ()
-        if settings.speaker_colors:
+        if settings.speaker_color_mode != "Off":
             with measure("speaker_detection"):
                 pcm = run(
                     "ffmpeg", "-v", "error", "-ss", f"{start:.9f}", *MP4_INPUT, "-i", source,
                     "-t", f"{end - start:.9f}", "-map", "0:a:0", "-ac", 1, "-ar", SAMPLE_RATE,
                     "-c:a", "pcm_f32le", "-f", "f32le", "pipe:1",
                 )
-                speaker_turns = detect_speaker_turns(pcm, models)
+                try:
+                    speaker_turns = detect_speaker_turns(pcm, models)
+                except RuntimeError:
+                    if settings.speaker_color_mode != "Auto-detect":
+                        raise
+                    # Optional detection may be missing or unverifiable. Never
+                    # use an unverified runtime or fail regular captions in Auto.
+                    speaker_turns = ()
         (work / "captions.ass").write_text(
             animated_captions(
                 words, start, end, settings, speaker_turns,
@@ -812,6 +908,7 @@ def process(project, report=print, *, speaker_exchange=False, retry_selection=Fa
 
 def exchange_windows(words, duration, settings=ClipSettings()):
     rows = sentences(words)
+    lower, upper = clip_length_bounds(settings)
     for reply_index, (reply_start, reply_end, reply) in enumerate(rows[1:], 1):
         first = reply_index - 1
         question_start, question_end, question = rows[first]
@@ -828,7 +925,7 @@ def exchange_windows(words, duration, settings=ClipSettings()):
             first -= 1
             question_start = rows[first][0]
         start = max(0, math.floor((question_start - 0.10) * FPS))
-        if settings.minimum * FPS <= end - start <= settings.maximum * FPS:
+        if lower <= end - start <= upper:
             yield {
                 "start": start, "end": end,
                 "excerpt": " ".join(row[2] for row in rows[first:reply_index + 1]),

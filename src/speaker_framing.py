@@ -24,6 +24,47 @@ def center_crop(width, height):
     )
 
 
+def fit_full_source(width, height):
+    return (
+        f"scale={width}:{height}:force_original_aspect_ratio=decrease:"
+        f"force_divisible_by=2:reset_sar=1,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,fps=30"
+    )
+
+
+def crop_needs_wide(observations, aspect, output_aspect, cuts, faces=(), band=(0, 1), fraction=1):
+    """A sustained missing, clipped, or wide group shot beats a confident guess."""
+    if aspect <= float(output_aspect) * 1.025:
+        return False
+    limit = round(0.65 * SAMPLE_FPS)
+    unsafe = group = active = 0
+    crop_width = min(1, fraction * float(output_aspect) / aspect)
+    top, bottom = band
+    for index, detected in enumerate(observations):
+        if active + 1 < len(cuts) and index >= cuts[active + 1][0]:
+            active += 1
+        if faces:
+            target = faces[cuts[active][1]]
+            left = min(1 - crop_width, max(0, target.x - crop_width / 2))
+            upper = min(bottom - fraction, max(top, target.y - 0.36 * fraction))
+        else:
+            left, upper = (1 - crop_width) / 2, top
+        def visible(face):
+            # Require facial room, not merely a center point touching the crop.
+            margin = max(0.008, face.height * 0.28 / aspect)
+            return (left + margin <= face.x <= left + crop_width - margin
+                    and upper + face.height * 0.45 <= face.y <= upper + fraction - face.height * 0.55)
+        unsafe = 0 if any(map(visible, detected)) else unsafe + 1
+        spread = max((f.x for f in detected), default=0) - min((f.x for f in detected), default=0)
+        wide_shot = (len(detected) >= 3 and not all(map(visible, detected))) or (
+            len(detected) >= 2 and spread >= max(0.24, crop_width)
+            and max(f.height for f in detected) <= 0.16
+        )
+        group = group + 1 if wide_shot else 0
+        if unsafe >= limit or group >= limit:
+            return True
+    return False
+
+
 @dataclass(frozen=True)
 class Face:
     x: float
@@ -198,6 +239,7 @@ def plan_framing(run, source, start, end, words, models, size=(720, 1280)):
     output_width, output_height = size
     output_aspect = Fraction(output_width, output_height)
     centered = Framing(center_crop(output_width, output_height))
+    full = Framing(fit_full_source(output_width, output_height))
     # FFmpeg applies the same rotation and display aspect ratio in both passes.
     width = 640
     aspect_filter = "scale=trunc(iw*sar/2)*2:ih,setsar=1"
@@ -210,7 +252,7 @@ def plan_framing(run, source, start, end, words, models, size=(720, 1280)):
         "-pix_fmt", "yuvj420p", "-q:v", "3", "-c:v", "mjpeg", "-f", "nut", "pipe:1",
     )
     if not pixels:
-        return centered
+        return full
 
     # Decode the analysis frames with PyAV, already installed by Faster Whisper.
     # The streamed images carry the actual dimensions after rotation/SAR handling.
@@ -248,13 +290,13 @@ def plan_framing(run, source, start, end, words, models, size=(720, 1280)):
 
     frame_count = len(observations)
     if frame_count < SAMPLE_FPS:
-        return centered
+        return full
     tracks = sorted(
         (track for track in face_tracks(observations) if len(track) >= SAMPLE_FPS),
         key=len, reverse=True,
     )
     if not tracks or len(set().union(*tracks)) < 0.60 * frame_count:
-        return centered
+        return full
     faces = [Face(*np.median([(f.x, f.y, f.height) for f in track.values()], axis=0), mouth=0)
              for track in tracks]
     # Use speaker cuts if separated participants share the frame. A steady
@@ -278,13 +320,15 @@ def plan_framing(run, source, start, end, words, models, size=(720, 1280)):
         detected_cuts = speaker_cuts(tracks, frame_count, speech)
         cuts = detected_cuts or cuts
     elif len(tracks[0]) < frame_count * 0.60 or abs(faces[0].x - 0.5) * aspect < output_aspect / 2:
-        return centered
+        return full if crop_needs_wide(observations, aspect, output_aspect, ()) else centered
     else:
         faces = faces[:1]
 
     top, bottom = picture_band(row_coverage, min(f.y for f in faces), max(f.y for f in faces),
                                2.3 * max(f.height for f in faces))
     crop_fraction = min(bottom - top, max(0.34, 3.5 * max(face.height for face in faces)))
+    if crop_needs_wide(observations, aspect, output_aspect, cuts, faces, (top, bottom), crop_fraction):
+        return full
     numerator, denominator = output_aspect.as_integer_ratio()
     step = 2 * denominator
     crop_height = f"max({step},trunc(min(ih*{crop_fraction:.6f},iw*{denominator}/{numerator})/{step})*{step})"

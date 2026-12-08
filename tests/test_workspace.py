@@ -14,7 +14,7 @@ from starlette.requests import Request
 
 from jobs import claim_job, enqueue, list_jobs, retry_job, run_job, worker
 from pipeline import ClipSettings, project_settings, read_json, write_json
-from server import media
+from server import STUDIO, media, static_file, studio, studio_page
 from workspace import COOKIE, create_account, database, project_root, sign_in, sign_out
 
 
@@ -48,6 +48,21 @@ class WorkspaceTest(unittest.TestCase):
         self.assertEqual(access(alice), 200)
         sign_out(alice)
         self.assertEqual(access(alice), 401)
+
+    def test_studio_page_needs_an_account_and_carries_the_brand(self):
+        response = studio(Request({"type": "http", "headers": [], "query_string": b""}))
+        self.assertEqual((response.status_code, response.headers["location"]), (307, "/account/login"))
+        page = studio_page()
+        self.assertIn("<title>EZProp</title>", page)
+        self.assertNotIn("favicon.png", page)
+        # Streamlit updates could change the markup these rely on.
+        for part in ('id="root"', 'id="ez-boot"', "/studio/favicon.svg", "/studio/studio.css", "/studio/studio.js"):
+            self.assertIn(part, page)
+
+    def test_studio_files_stay_inside_their_folder(self):
+        self.assertEqual(static_file(STUDIO, "tokens.css").status_code, 200)
+        for asset in ("../server.py", "..\server.py", str(STUDIO.parent / "server.py"), "", "missing.css"):
+            self.assertEqual(static_file(STUDIO, asset).status_code, 404, asset)
 
     def test_queue_retries_are_scoped_and_project_jobs_are_deduplicated(self):
         first = enqueue(self.owner, "render", "Source", {}, project=self.project)

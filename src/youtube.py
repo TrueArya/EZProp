@@ -1,4 +1,5 @@
 import os
+from datetime import datetime, timezone
 from contextlib import nullcontext
 import re
 import shutil
@@ -12,6 +13,25 @@ from pipeline import DATA, import_source, read_json, write_json
 YOUTUBE_HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com"}
 ENGAGEMENT_FIELDS = ("view_count", "like_count", "dislike_count")
 VIDEO_ID = re.compile(r"[\w-]{11}", flags=re.ASCII)
+
+
+def video_post_date(entry):
+    """Use upload/publication metadata only, never the time we fetched it."""
+    for field in ("upload_date", "release_date"):
+        value = entry.get(field)
+        if isinstance(value, str) and re.fullmatch(r"[0-9]{8}", value):
+            try:
+                return datetime.strptime(value, "%Y%m%d").date().isoformat()
+            except ValueError:
+                pass
+    for field in ("release_timestamp", "timestamp"):
+        value = entry.get(field)
+        if type(value) in {int, float} and value > 0:
+            try:
+                return datetime.fromtimestamp(value, timezone.utc).date().isoformat()
+            except (OverflowError, OSError, ValueError):
+                pass
+    return None
 
 
 def youtube_url(identifier):
@@ -80,6 +100,7 @@ def search_youtube(query):
             "url": youtube_url(identifier),
             "title": entry["title"], "channel": entry.get("channel") or entry.get("uploader"),
             "duration": entry.get("duration"),
+            "post_date": video_post_date(entry),
             **{field: entry[field] for field in ENGAGEMENT_FIELDS if entry.get(field) is not None},
         })
     if videos:
@@ -105,6 +126,7 @@ def add_engagement_counts(video):
         return video
     return {
         **video,
+        "post_date": video_post_date(details) or video.get("post_date"),
         **{field: details[field] for field in ENGAGEMENT_FIELDS if details.get(field) is not None},
     }
 

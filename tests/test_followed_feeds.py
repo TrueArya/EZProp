@@ -1,3 +1,4 @@
+from datetime import datetime, timedelta, timezone
 import socket
 import unittest
 from unittest.mock import patch
@@ -34,12 +35,40 @@ class FollowedFeedTest(unittest.TestCase):
         self.assertTrue(story.followed)
         self.assertEqual((story.title, story.recording, story.thumbnail), ("Article", "", ""))
 
-    def test_snapshot_reserves_one_spot_without_expanding_the_grid(self):
+    def test_snapshot_prioritizes_follows_without_expanding_the_grid(self):
         stories = [Story(f"Story {i}", f"https://example.org/{i}", "Pub", "History", None) for i in range(4)]
         stories.append(Story("Followed article", "https://example.org/followed", "Pub", "History", None,
                              followed=True))
         self.assertEqual([story.title for story in snapshot_selection(stories, recording=False)],
-                         ["Story 0", "Story 1", "Followed article"])
+                         ["Followed article", "Story 0", "Story 1"])
+
+    def test_snapshot_keeps_one_important_outside_story_and_diversifies_follows(self):
+        now = datetime(2026, 12, 8, tzinfo=timezone.utc)
+        def row(title, key, source, followed=False, days=0, views=None):
+            return Story(title, f"https://example.org/{key}", source, "History", now - timedelta(days=days),
+                         followed=followed, view_count=views)
+
+        stories = [
+            row("Amazing reaction!", "hype", "Viral", views=100_000_000),
+            row("Supreme Court blocks policy", "major", "News"),
+            row("Recent essay", "a", "Follow 1", True),
+            row("More from the same source", "aa", "Follow 1", True),
+            row("Short documentary", "b", "Follow 2", True, days=1),
+            row("Ceasefire announced last month", "old", "News", days=30, views=100_000_000),
+        ]
+        selection = snapshot_selection(stories, recording=False, now=now)
+        self.assertEqual([story.title for story in selection],
+                         ["Supreme Court blocks policy", "Recent essay", "Short documentary"])
+
+    def test_snapshot_does_not_show_duplicate_copies(self):
+        now = datetime(2026, 12, 8, tzinfo=timezone.utc)
+        title = "Supreme Court rules on education funding"
+        followed = Story(title, "https://example.org/followed", "Followed", "Politics", now, followed=True)
+        news = Story(title, "https://example.org/independent", "News", "Politics", now)
+        second = Story("Ceasefire clears key hurdle", "https://example.org/ceasefire", "News", "Politics", now,
+                       related=(("News 2", "https://example.com/2"), ("News 3", "https://example.com/3")))
+        self.assertEqual(set(snapshot_selection([followed, news, second], recording=False, now=now)),
+                         {followed, second})
 
     @patch("publisher_articles.HTTPSConnectionPool")
     @patch("publisher_articles.socket.getaddrinfo")

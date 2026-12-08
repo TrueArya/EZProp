@@ -31,7 +31,7 @@ class YouTubeInputTest(unittest.TestCase):
             if url == "ytsearch10:public hearing":
                 return {"entries": entries}
             if url == first_url:
-                return {"view_count": 1234, "like_count": 0}
+                return {"view_count": 1234, "like_count": 0, "upload_date": "20261207"}
             if url == second_url:
                 raise DownloadError("Metadata request failed")
             self.fail(f"Unexpected metadata request for {url}")
@@ -41,6 +41,8 @@ class YouTubeInputTest(unittest.TestCase):
         self.assertEqual([pick["url"] for pick in picks], [first_url, second_url])
         self.assertEqual(picks[0]["view_count"], 1234)
         self.assertEqual(picks[0]["like_count"], 0)
+        self.assertEqual(picks[0]["post_date"], "2026-12-07")
+        self.assertIsNone(picks[1]["post_date"])
         self.assertEqual(picks[1]["view_count"], 800)
         self.assertNotIn("like_count", picks[1])
         self.assertEqual(extract.call_count, 3)

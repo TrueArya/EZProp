@@ -86,7 +86,7 @@ def prepare_export(project, clip, work, aspect, caption_mode, framing, margin):
 
 def export_stem(source_title, clip_id, start, aspect):
     title = re.sub(r'[<>:"/\\|?*\x00-\x1f]', " ", source_title)
-    title = " ".join(title.split()).strip(". ")[:70].rstrip(". ") or "EzProp"
+    title = " ".join(title.split()).strip(". ")[:70].rstrip(". ") or "EZProp"
     width, height = ASPECT_RATIOS[aspect]
     seconds = start // FPS
     hours, remainder = divmod(seconds, 3600)

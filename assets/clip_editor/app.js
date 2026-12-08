@@ -1,361 +1,592 @@
-const samples = [{id:"sample",order:1,duration:37.47,start:0,end:1124,file:"sample.mp4",copy:"Two speakers discuss better signs for the library.",reason:"Practice on the original EZProp sample.",excerpt:"Two-speaker EZProp practice recording.",decision:"Needs review"}];
-const destinations = [
-  { id: "shorts", name: "YouTube Shorts", mark: "▶", className: "youtube" },
-  { id: "reels", name: "Instagram Reels", mark: "◎", className: "instagram" },
-  { id: "tiktok", name: "TikTok", mark: "♪", className: "tiktok" },
-];
-const STORE_KEY = "youtube-clipper-site-v1";
-const $ = (selector) => document.querySelector(selector);
-const clipGrid = $("#clip-grid");
-let userClips = [];
-let uploadedObjectUrl = null;
-let toastTimer;
-let state = readState();
+const SHORTEST = 10;
+const LONGEST = 30;
+const STRIP_SPAN = 90;
+const DESTINATIONS = ["YouTube Shorts", "Instagram Reels", "TikTok"];
+const STORE_KEY = "ezprop-clip-editor";
 
-function readState() {
+const $ = id => document.getElementById(id);
+const clamp = (value, low, high) => Math.min(high, Math.max(low, value));
+const tenth = value => Math.round(value * 10) / 10;
+const source = $("source");
+const preview = $("preview");
+const picture = preview.getContext("2d");
+// A second copy of the video draws the film strip, so playback never jumps.
+const sampler = Object.assign(document.createElement("video"), {muted: true, preload: "auto", playsInline: true});
+const canRecord = Boolean(window.MediaRecorder && preview.captureStream && source.captureStream);
+
+const clips = [];
+let length = 0;
+let cut = {start: 0, end: 0};
+let view = {start: 0, span: 0};
+let playingCut = false;
+let recording = null;
+let objectUrl = null;
+let posting = readPosting();
+
+function readPosting() {
   try {
     const saved = JSON.parse(localStorage.getItem(STORE_KEY));
-    return {
-      decisions: { "13": "Approved", "27": "Skipped", ...(saved?.decisions || {}) },
-      copies: { ...(saved?.copies || {}) },
-      destinations: Array.isArray(saved?.destinations) ? saved.destinations : ["shorts", "reels", "tiktok"],
-    };
+    if (Array.isArray(saved)) return DESTINATIONS.filter(name => saved.includes(name));
   } catch {
-    return { decisions: { "13": "Approved", "27": "Skipped" }, copies: {}, destinations: ["shorts", "reels", "tiktok"] };
+    // Start with every destination when nothing readable was saved.
   }
+  return [...DESTINATIONS];
 }
 
-function persist() {
-  localStorage.setItem(STORE_KEY, JSON.stringify(state));
-}
-
-function escapeHTML(value) {
-  return String(value).replace(/[&<>"']/g, (character) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[character]);
-}
-
-function timestamp(seconds) {
-  const whole = Math.floor(seconds);
+function timecode(seconds, decimals = 1) {
+  const units = 10 ** decimals;
+  const total = Math.round(Math.max(0, seconds) * units);
+  const whole = Math.floor(total / units);
   const hours = Math.floor(whole / 3600);
-  const minutes = Math.floor((whole % 3600) / 60);
-  const secs = whole % 60;
-  return hours ? `${hours}:${String(minutes).padStart(2, "0")}:${String(secs).padStart(2, "0")}` : `${String(minutes).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+  const minutes = Math.floor(whole / 60) % 60;
+  const rest = String(whole % 60).padStart(2, "0") + (decimals ? `.${total % units}` : "");
+  return hours ? `${hours}:${String(minutes).padStart(2, "0")}:${rest}` : `${minutes}:${rest}`;
 }
 
-function allClips() {
-  const demoClips = uploadedObjectUrl ? [] : samples.map((clip) => ({ ...clip, local: false, src: `./assets/${clip.file}`, copy: state.copies[clip.id] ?? clip.copy, decision: state.decisions[clip.id] ?? clip.decision }));
-  return [...demoClips, ...userClips];
+function parseTimecode(text) {
+  const parts = text.trim().split(":").map(part => part.trim() ? Number(part) : NaN);
+  if (parts.length > 3 || parts.some(part => !Number.isFinite(part) || part < 0)) return null;
+  return parts.reduce((total, part) => total * 60 + part, 0);
 }
 
-function showToast(message) {
-  const toast = $("#toast");
-  toast.textContent = message;
-  toast.classList.add("show");
+let toastTimer;
+function toast(message) {
+  $("toast").textContent = message;
+  $("toast").classList.add("is-shown");
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => toast.classList.remove("show"), 2600);
+  toastTimer = setTimeout(() => $("toast").classList.remove("is-shown"), 3600);
 }
 
-function statusClass(decision) {
-  return decision === "Approved" ? "approved" : decision === "Skipped" ? "skipped" : "";
-}
-
-function renderClips() {
-  const clips = allClips();
-  $("#clip-count-chip").textContent = String(clips.length);
-  $("#nav-review-count").textContent = String(clips.length);
-  if (!clips.length) {
-    clipGrid.innerHTML = '<div class="empty-review"><strong>Your review is clear.</strong><span>Add a video to make a clip preview.</span></div>';
-    return;
-  }
-  clipGrid.innerHTML = clips.map((clip, index) => {
-    const label = clip.local ? "NEW CLIP" : `MOMENT ${String(index + 1).padStart(2, "0")}`;
-    const status = clip.decision || "Needs review";
-    return `<article class="clip-card" data-clip-id="${escapeHTML(clip.id)}">
-      <div class="clip-media"><video src="${escapeHTML(clip.src)}" controls playsinline preload="metadata" aria-label="${escapeHTML(`Clip ${index + 1} preview`)}"></video><span class="clip-position">${label}</span><span class="clip-duration">${escapeHTML(Number(clip.duration).toFixed(1))}s</span>${clip.local ? '<span class="clip-quality">BROWSER EXPORT</span>' : '<span class="clip-quality">9:16 · CAPTIONED</span>'}</div>
-      <div class="clip-body"><div class="clip-topline"><h3>${clip.local ? "Your new clip" : `Clip ${index + 1}`}</h3><span class="decision-badge ${statusClass(status)}">${escapeHTML(status)}</span></div>
-        <p class="clip-reason">${escapeHTML(clip.reason)}</p>${clip.excerpt ? `<p class="clip-excerpt">“${escapeHTML(clip.excerpt)}”</p>` : ""}
-        <label class="copy-label" for="copy-${escapeHTML(clip.id)}">POST COPY</label><textarea class="clip-copy" id="copy-${escapeHTML(clip.id)}" maxlength="500" data-copy-id="${escapeHTML(clip.id)}">${escapeHTML(clip.copy)}</textarea>
-        <div class="clip-actions"><button class="clip-action approve" data-decision="Approved" data-id="${escapeHTML(clip.id)}">✓ Approve</button><button class="clip-action" data-decision="Skipped" data-id="${escapeHTML(clip.id)}">Skip</button></div>
-        <a class="download-clip" href="${escapeHTML(clip.src)}" download="${escapeHTML(clip.local ? `clip-${clip.id}.webm` : `kennedy-clip-${clip.order}.mp4`)}">Download clip <span aria-hidden="true">↓</span></a>
-      </div></article>`;
-  }).join("");
-}
-
-function renderStats() {
-  const clips = allClips();
-  const approved = clips.filter((clip) => clip.decision === "Approved").length;
-  const skipped = clips.filter((clip) => clip.decision === "Skipped").length;
-  $("#stat-clips").textContent = String(clips.length).padStart(2, "0");
-  $("#stat-approved").textContent = String(approved).padStart(2, "0");
-  $("#stat-skipped").textContent = String(skipped).padStart(2, "0");
-}
-
-function renderQueue() {
-  const approved = allClips().filter((clip) => clip.decision === "Approved");
-  const chosen = destinations.filter((destination) => state.destinations.includes(destination.id));
-  const rows = approved.flatMap((clip, index) => chosen.map((destination) => ({ clip, destination, index })));
-  const tableWrap = $(".queue-table-wrap");
-  const empty = $("#queue-empty");
-  tableWrap.classList.toggle("hidden", rows.length === 0);
-  empty.classList.toggle("hidden", rows.length !== 0);
-  if (!rows.length) {
-    $("#queue-body").innerHTML = "";
-    return;
-  }
-  $("#queue-body").innerHTML = rows.map(({ clip, destination, index }) => `<tr>
-    ${index % chosen.length === 0 ? `<td rowspan="${chosen.length}" class="queue-clip-cell"><img class="queue-thumb" src="${escapeHTML(clip.src)}" alt="" /><span><strong>${escapeHTML(clip.local ? "Your new clip" : "Clip " + clip.order)}</strong><small>${escapeHTML(Number(clip.duration).toFixed(1))} sec · 9:16</small></span></td>` : ""}
-    <td class="queue-destination"><span class="destination-logo ${destination.className}">${destination.mark}</span> ${destination.name}</td><td class="queue-copy" title="${escapeHTML(clip.copy)}">${escapeHTML(clip.copy)}</td><td><span class="queue-status">Dry run · queued</span></td></tr>`).join("");
-}
-
-function render() {
-  renderClips();
-  renderStats();
-  renderQueue();
-}
-
-function showUploader() {
-  $("#demo-source-content").classList.add("hidden");
-  $("#upload-content").classList.remove("hidden");
-  $("#source-title").textContent = uploadedObjectUrl ? "Your uploaded video" : "Add a video to get started";
-  $("#upload-content").scrollIntoView({ behavior: "smooth", block: "center" });
-  setTimeout(() => $("#video-file").focus(), 400);
-}
-
-function resetUploader() {
-  if (uploadedObjectUrl) URL.revokeObjectURL(uploadedObjectUrl);
-  uploadedObjectUrl = null;
-  userClips.forEach((clip) => URL.revokeObjectURL(clip.src));
-  userClips = [];
-  $("#video-file").value = "";
-  $("#manual-editor").classList.add("hidden");
-  $("#source-player").removeAttribute("src");
-  $("#demo-source-content").classList.remove("hidden");
-  $("#upload-content").classList.add("hidden");
-  $("#source-title").textContent = "Rice University, 1962";
-  $("#breadcrumb-project").textContent = "Rice University, 1962";
-  $("#source-duration").textContent = "17:47";
-  $("#source-stat-label").textContent = "Rice address · 1962";
-  $("#sample-project").classList.add("selected");
-  render();
-}
-
-function importVideo(file) {
-  if (!file || !file.type.startsWith("video/")) return;
-  if (file.size > 2_000_000_000) {
-    showToast("Choose a video smaller than 2 GB.");
-    return;
-  }
-  if (uploadedObjectUrl) URL.revokeObjectURL(uploadedObjectUrl);
-  uploadedObjectUrl = URL.createObjectURL(file);
-  const player = $("#source-player");
-  player.src = uploadedObjectUrl;
-  player.onloadedmetadata = () => {
-    const length = Number.isFinite(player.duration) ? player.duration : 30;
-    $("#uploaded-name").textContent = file.name;
-    $("#uploaded-meta").textContent = `${timestamp(length)} source · ${Math.round(file.size / 1_000_000)} MB · local to this browser`;
-    $("#source-duration").textContent = timestamp(length);
-    $("#source-stat-label").textContent = "Local video · this browser";
-    $("#clip-start").max = String(Math.max(0, length - 10));
-    $("#clip-end").max = String(length);
-    $("#clip-end").value = String(Math.min(20, Math.floor(length)));
-    $("#manual-editor").classList.remove("hidden");
-    $("#source-title").textContent = file.name;
-    $("#breadcrumb-project").textContent = "New video";
-    $("#sample-project").classList.remove("selected");
-    player.focus();
-    showToast("Video ready. Choose a 10–30 second excerpt.");
-  };
-  player.onerror = () => showToast("This video could not be opened in your browser.");
-}
-
-function wrapCaption(context, text, maxWidth) {
-  const words = text.trim().split(/\s+/).filter(Boolean);
-  const lines = [];
-  let line = "";
-  for (const word of words) {
-    const candidate = line ? `${line} ${word}` : word;
-    if (context.measureText(candidate).width > maxWidth && line) {
-      lines.push(line);
-      line = word;
-    } else line = candidate;
-  }
-  if (line) lines.push(line);
-  return lines.slice(0, 3);
-}
-
-function drawVerticalFrame(context, canvas, video, caption) {
-  const width = canvas.width;
-  const height = canvas.height;
-  if (video.videoWidth && video.videoHeight) {
-    const scale = Math.max(width / video.videoWidth, height / video.videoHeight);
-    const drawWidth = video.videoWidth * scale;
-    const drawHeight = video.videoHeight * scale;
-    context.fillStyle = "#101714";
-    context.fillRect(0, 0, width, height);
-    context.drawImage(video, (width - drawWidth) / 2, (height - drawHeight) / 2, drawWidth, drawHeight);
-  }
-  if (!caption) return;
-  const upper = caption.toLocaleUpperCase();
-  let fontSize = 45;
-  context.font = `800 ${fontSize}px Manrope, Arial, sans-serif`;
-  let lines = wrapCaption(context, upper, width - 90);
-  while (lines.some((line) => context.measureText(line).width > width - 90) && fontSize > 30) {
-    fontSize -= 2;
-    context.font = `800 ${fontSize}px Manrope, Arial, sans-serif`;
-    lines = wrapCaption(context, upper, width - 90);
-  }
-  const lineHeight = fontSize * 1.2;
-  const boxHeight = lines.length * lineHeight + 48;
-  const boxY = height - boxHeight - 100;
-  context.fillStyle = "#101714d9";
-  context.beginPath();
-  context.roundRect(35, boxY, width - 70, boxHeight, 18);
-  context.fill();
-  context.textAlign = "center";
-  context.textBaseline = "middle";
-  context.font = `800 ${fontSize}px Manrope, Arial, sans-serif`;
-  context.fillStyle = "#f7fff9";
-  lines.forEach((line, index) => context.fillText(line, width / 2, boxY + 24 + lineHeight * (index + .5), width - 92));
-  context.fillStyle = "#75edb5";
-  context.fillRect(width / 2 - 48, boxY + boxHeight - 10, 96, 4);
-}
-
-async function exportClip() {
-  const video = $("#source-player");
-  const start = Number($("#clip-start").value);
-  const end = Number($("#clip-end").value);
-  const caption = $("#clip-caption").value.trim();
-  if (!video.src || !Number.isFinite(video.duration)) return showToast("Choose a video first.");
-  if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start || end - start < 10 || end - start > 30) return showToast("Choose a clip between 10 and 30 seconds.");
-  if (end > video.duration) return showToast("The clip end is beyond the video length.");
-  if (!caption) return showToast("Add a short caption for your clip.");
-  if (!window.MediaRecorder || !HTMLCanvasElement.prototype.captureStream || !video.captureStream) return showToast("Clip export needs a recent version of Chrome or Edge.");
-  const button = $("#create-clip");
-  button.disabled = true;
-  button.textContent = "Rendering your clip…";
-  const canvas = document.createElement("canvas");
-  canvas.width = 720;
-  canvas.height = 1280;
-  const context = canvas.getContext("2d");
-  const canvasStream = canvas.captureStream(30);
-  let sourceStream;
-  let recorder;
-  try {
-    sourceStream = video.captureStream();
-    const outputStream = new MediaStream([...canvasStream.getVideoTracks(), ...sourceStream.getAudioTracks()]);
-    const preferred = "video/webm;codecs=vp9,opus";
-    recorder = new MediaRecorder(outputStream, { mimeType: MediaRecorder.isTypeSupported(preferred) ? preferred : "video/webm" });
-    const chunks = [];
-    recorder.ondataavailable = (event) => { if (event.data.size) chunks.push(event.data); };
-    const finished = new Promise((resolve, reject) => {
-      recorder.onstop = () => resolve(new Blob(chunks, { type: recorder.mimeType || "video/webm" }));
-      recorder.onerror = (event) => reject(event.error || new Error("The browser stopped recording the clip."));
-    });
-    await new Promise((resolve, reject) => {
-      const ready = () => { video.removeEventListener("seeked", ready); resolve(); };
-      video.addEventListener("seeked", ready, { once: true });
-      video.currentTime = start;
-      if (Math.abs(video.currentTime - start) < .05) { video.removeEventListener("seeked", ready); resolve(); }
-      setTimeout(() => { video.removeEventListener("seeked", ready); reject(new Error("Could not seek to the selected start time.")); }, 5000);
-    });
-    await video.play();
-    recorder.start(250);
-    let raf;
-    const renderFrame = () => {
-      drawVerticalFrame(context, canvas, video, caption);
-      if (video.currentTime >= end || video.ended) {
-        video.pause();
-        if (recorder.state !== "inactive") recorder.stop();
-        return;
-      }
-      raf = requestAnimationFrame(renderFrame);
+function seek(video, time) {
+  return new Promise((resolve, reject) => {
+    const done = () => {
+      clearTimeout(timer);
+      resolve();
     };
-    renderFrame();
-    const blob = await Promise.race([finished, new Promise((_, reject) => setTimeout(() => reject(new Error("Clip export timed out.")), (end - start) * 2500))]);
-    cancelAnimationFrame(raf);
-    outputStream.getTracks().forEach((track) => track.stop());
-    const outputUrl = URL.createObjectURL(blob);
-    const id = `local-${Date.now()}`;
-    userClips.unshift({ id, order: 0, local: true, src: outputUrl, duration: end - start, start, end, file: `clip-${id}.webm`, copy: caption, reason: `Created from ${$("#uploaded-name").textContent} in this browser.`, excerpt: "", decision: "Needs review" });
-    render();
-    $("#review").scrollIntoView({ behavior: "smooth", block: "start" });
-    showToast("Your vertical clip is ready for review.");
-  } catch (error) {
-    if (recorder && recorder.state !== "inactive") recorder.stop();
-    showToast(error?.message?.includes("play") ? "Allow video playback to finish the export." : "The browser could not export this clip. Try a shorter excerpt.");
-  } finally {
-    video.pause();
-    if (sourceStream) sourceStream.getTracks().forEach((track) => track.stop());
-    canvasStream.getTracks().forEach((track) => track.stop());
-    button.disabled = false;
-    button.textContent = "Create vertical clip";
+    const timer = setTimeout(() => {
+      video.removeEventListener("seeked", done);
+      reject(new Error("The video did not move to that time."));
+    }, 5000);
+    video.addEventListener("seeked", done, {once: true});
+    video.currentTime = time;
+  });
+}
+
+/* ---------- Opening a video ---------- */
+
+function openFile(file) {
+  if (!file || recording) return;
+  if (!file.type.startsWith("video/")) return toast("Choose an MP4, WebM or MOV video.");
+  if (file.size > 2_000_000_000) return toast("Choose a video smaller than 2 GB.");
+  const url = URL.createObjectURL(file);
+  openVideo(url, file.name, url);
+}
+
+function openVideo(url, name, ownedUrl = null) {
+  const probe = Object.assign(document.createElement("video"), {preload: "metadata"});
+  const refuse = message => {
+    if (ownedUrl) URL.revokeObjectURL(ownedUrl);
+    toast(message);
+  };
+  probe.onerror = () => refuse("This browser cannot play that video. Try an MP4.");
+  probe.onloadedmetadata = () => {
+    if (recording) return refuse("Finish the current recording first.");
+    if (!probe.videoWidth || !Number.isFinite(probe.duration)) return refuse("This browser cannot play that video. Try an MP4.");
+    if (probe.duration < SHORTEST) return refuse(`Choose a video that is at least ${SHORTEST} seconds long.`);
+    source.pause();
+    playingCut = false;
+    length = Math.floor(probe.duration * 10) / 10;
+    view = {start: 0, span: Math.min(length, STRIP_SPAN)};
+    cut = {start: 0, end: Math.min(20, length)};
+    source.src = sampler.src = url;
+    if (objectUrl) URL.revokeObjectURL(objectUrl);
+    objectUrl = ownedUrl;
+
+    const ratio = probe.videoWidth / probe.videoHeight;
+    $("stage").style.setProperty("--ratio", ratio);
+    $("stage").style.setProperty("--crop-w", `${Math.min(1, 9 / 16 / ratio) * 100}%`);
+    $("stage").style.setProperty("--crop-h", `${Math.min(1, ratio / (9 / 16)) * 100}%`);
+    $("source-name").textContent = name;
+    $("length").textContent = timecode(length, 0);
+    $("scrub").max = length;
+    $("overview").hidden = length <= STRIP_SPAN;
+    $("clip-caption").value = "";
+    $("cut-problem").textContent = canRecord ? "" : "Creating a clip needs a current version of Chrome or Edge.";
+    $("create-clip").disabled = !canRecord;
+    $("welcome").hidden = true;
+    $("workspace").hidden = $("bar-tools").hidden = false;
+    showView();
+    scrollTo({top: 0});
+  };
+  probe.src = url;
+}
+
+/* ---------- Timeline ---------- */
+
+// The edge being held moves freely and the other one follows to keep the clip 10 to 30 seconds long.
+function setCut(edge, time) {
+  let {start, end} = cut;
+  if (edge === "start") {
+    start = clamp(time, 0, length - SHORTEST);
+    end = Math.min(length, clamp(end, start + SHORTEST, start + LONGEST));
+  } else if (edge === "end") {
+    end = clamp(time, SHORTEST, length);
+    start = Math.max(0, clamp(start, end - LONGEST, end - SHORTEST));
+  } else {
+    const span = end - start;
+    start = clamp(time, 0, length - span);
+    end = start + span;
+  }
+  cut = {start: tenth(start), end: tenth(end)};
+  showCut();
+}
+
+function showCut() {
+  $("cut").style.left = `${(cut.start - view.start) / view.span * 100}%`;
+  $("cut").style.width = `${(cut.end - cut.start) / view.span * 100}%`;
+  $("overview-cut").style.left = `${cut.start / length * 100}%`;
+  $("overview-cut").style.width = `${(cut.end - cut.start) / length * 100}%`;
+  $("clip-start").value = timecode(cut.start);
+  $("clip-end").value = timecode(cut.end);
+  $("cut-length").textContent = `${(cut.end - cut.start).toFixed(1)} s`;
+  for (const [edge, low, high] of [["start", 0, length - SHORTEST], ["end", SHORTEST, length]]) {
+    const handle = $(`handle-${edge}`);
+    handle.setAttribute("aria-valuemin", low);
+    handle.setAttribute("aria-valuemax", high);
+    handle.setAttribute("aria-valuenow", cut[edge]);
+    handle.setAttribute("aria-valuetext", timecode(cut[edge]));
+  }
+  showTime();
+}
+
+function showTime() {
+  const time = source.currentTime;
+  const along = (time - view.start) / view.span;
+  $("now").textContent = timecode(time);
+  $("playhead").style.transform = `translateX(${along * $("strip").clientWidth}px)`;
+  $("playhead").hidden = along < 0 || along > 1;
+  $("scrub").value = time;
+  $("scrub").setAttribute("aria-valuetext", timecode(time));
+  $("scrub").style.setProperty("--level", `${time / length * 100}%`);
+}
+
+function showView() {
+  $("ruler").replaceChildren(...Array.from({length: 7}, (_, index) => {
+    const mark = document.createElement("span");
+    mark.textContent = timecode(view.start + view.span * index / 6, 0);
+    return mark;
+  }));
+  showCut();
+  drawStripSoon();
+}
+
+// Long videos show a 90 second stretch of film around the time being worked on.
+function lookAt(time) {
+  const start = clamp(time - view.span / 2, 0, length - view.span);
+  if (start === view.start) return;
+  view.start = start;
+  showView();
+}
+
+function keepInView(time) {
+  if (time < view.start || time > view.start + view.span) lookAt(time);
+}
+
+let stripTimer;
+let stripRun = 0;
+function drawStripSoon() {
+  const run = ++stripRun;
+  clearTimeout(stripTimer);
+  stripTimer = setTimeout(() => drawStrip(run), 140);
+}
+
+async function drawStrip(run) {
+  const canvas = $("frames");
+  const scale = Math.min(2, devicePixelRatio);
+  const width = Math.round(canvas.clientWidth * scale);
+  const height = Math.round(canvas.clientHeight * scale);
+  if (!width || !height) return;
+  canvas.width = width;
+  canvas.height = height;
+  const context = canvas.getContext("2d");
+  const ratio = parseFloat($("stage").style.getPropertyValue("--ratio"));
+  const count = Math.max(6, Math.round(width / (height * Math.max(ratio, 1))));
+  const cell = width / count;
+  try {
+    for (let index = 0; index < count; index += 1) {
+      await seek(sampler, view.start + (index + .5) * view.span / count);
+      if (run !== stripRun) return;
+      const zoom = Math.max(cell / sampler.videoWidth, height / sampler.videoHeight);
+      const [cropWidth, cropHeight] = [cell / zoom, height / zoom];
+      context.drawImage(sampler, (sampler.videoWidth - cropWidth) / 2, (sampler.videoHeight - cropHeight) / 2,
+        cropWidth, cropHeight, index * cell, 0, cell - scale, height);
+    }
+  } catch {
+    // The strip is a visual aid. Trimming works without it.
   }
 }
 
-clipGrid.addEventListener("input", (event) => {
-  const target = event.target;
-  if (!target.matches("[data-copy-id]")) return;
-  const id = target.dataset.copyId;
-  const local = userClips.find((clip) => clip.id === id);
-  if (local) local.copy = target.value;
-  else state.copies[id] = target.value;
-  persist();
-  renderQueue();
+$("strip").addEventListener("pointerdown", event => {
+  if (event.button) return;
+  event.preventDefault();
+  const strip = $("strip");
+  const box = strip.getBoundingClientRect();
+  const timeAt = x => clamp(view.start + (x - box.left) / box.width * view.span, view.start, view.start + view.span);
+  const handle = event.target.closest(".handle");
+  const edge = handle ? handle.id.replace("handle-", "") : event.target.closest(".cut") ? "both" : null;
+  const grabbed = timeAt(event.clientX);
+  const first = cut.start;
+  let moved = false;
+  playingCut = false;
+  handle?.focus({preventScroll: true});
+  strip.setPointerCapture(event.pointerId);
+  const move = ({clientX}) => {
+    if (!moved && Math.abs(clientX - event.clientX) < 3) return;
+    moved = true;
+    const time = timeAt(clientX);
+    if (edge) {
+      strip.classList.add("is-trimming");
+      source.pause();
+      setCut(edge, edge === "both" ? first + time - grabbed : time);
+    }
+    source.currentTime = edge === "end" ? cut.end : edge ? cut.start : time;
+  };
+  const release = () => {
+    strip.classList.remove("is-trimming");
+    strip.removeEventListener("pointermove", move);
+    strip.removeEventListener("pointerup", release);
+    strip.removeEventListener("pointercancel", release);
+    if (!moved && !handle) source.currentTime = grabbed;
+  };
+  strip.addEventListener("pointermove", move);
+  strip.addEventListener("pointerup", release);
+  strip.addEventListener("pointercancel", release);
 });
 
-clipGrid.addEventListener("click", (event) => {
-  const button = event.target.closest("[data-decision]");
-  if (!button) return;
-  const { id, decision } = button.dataset;
-  const local = userClips.find((clip) => clip.id === id);
-  if (local) local.decision = decision;
-  else state.decisions[id] = decision;
-  persist();
-  render();
-  showToast(decision === "Approved" ? "Clip approved and added to the dry-run queue." : "Clip skipped.");
-});
-
-$("#add-video").addEventListener("click", showUploader);
-$("#choose-video").addEventListener("click", showUploader);
-$("#new-project").addEventListener("click", showUploader);
-$("#sample-project").addEventListener("click", resetUploader);
-$("#video-file").addEventListener("change", (event) => importVideo(event.target.files?.[0]));
-const dropZone = document.querySelector(".drop-zone");
-dropZone.addEventListener("dragover", (event) => { event.preventDefault(); dropZone.classList.add("dragging"); });
-dropZone.addEventListener("dragleave", () => dropZone.classList.remove("dragging"));
-dropZone.addEventListener("drop", (event) => { event.preventDefault(); dropZone.classList.remove("dragging"); importVideo(event.dataTransfer.files?.[0]); });
-$("#create-clip").addEventListener("click", exportClip);
-$("#help-button").addEventListener("click", () => $("#about-dialog").showModal());
-$("#reset-demo").addEventListener("click", () => {
-  localStorage.removeItem(STORE_KEY);
-  state = { decisions: { "13": "Approved", "27": "Skipped" }, copies: {}, destinations: ["shorts", "reels", "tiktok"] };
-  resetUploader();
-  showToast("Sample project reset.");
-});
-
-document.querySelectorAll(".destination-option input").forEach((input) => {
-  input.checked = state.destinations.includes(input.value);
-  input.addEventListener("change", () => {
-    state.destinations = [...document.querySelectorAll(".destination-option input:checked")].map((item) => item.value);
-    persist();
-    renderQueue();
+for (const edge of ["start", "end"]) {
+  const nudge = time => {
+    setCut(edge, time);
+    keepInView(cut[edge]);
+    playingCut = false;
+    source.currentTime = cut[edge];
+  };
+  $(`handle-${edge}`).addEventListener("keydown", event => {
+    const step = {ArrowLeft: -.1, ArrowDown: -.1, ArrowRight: .1, ArrowUp: .1, PageDown: -5, PageUp: 5}[event.key];
+    if (!step) return;
+    event.preventDefault();
+    nudge(cut[edge] + step);
   });
+  $(`clip-${edge}`).addEventListener("change", event => {
+    const time = parseTimecode(event.target.value);
+    if (time === null) showCut();
+    else nudge(time);
+  });
+  $(`mark-${edge}`).addEventListener("click", () => setCut(edge, source.currentTime));
+}
+
+$("scrub").addEventListener("input", event => {
+  playingCut = false;
+  source.currentTime = event.target.valueAsNumber;
+  lookAt(event.target.valueAsNumber);
+});
+new ResizeObserver(() => {
+  if (!length) return;
+  showTime();
+  drawStripSoon();
+}).observe($("strip"));
+
+/* ---------- Playback ---------- */
+
+function play() {
+  source.play().catch(error => error.name === "AbortError" || toast("The browser blocked playback. Press play again."));
+}
+
+function togglePlay() {
+  playingCut = false;
+  if (source.paused) play();
+  else source.pause();
+}
+
+$("play").addEventListener("click", togglePlay);
+source.addEventListener("click", togglePlay);
+$("play-cut").addEventListener("click", () => {
+  source.currentTime = cut.start;
+  playingCut = true;
+  keepInView(cut.start);
+  play();
 });
 
-$("#download-queue").addEventListener("click", () => {
-  const approved = allClips().filter((clip) => clip.decision === "Approved");
-  const chosen = destinations.filter((destination) => state.destinations.includes(destination.id));
-  if (!approved.length || !chosen.length) return showToast("Approve a clip and select a destination first.");
-  const rows = [["Clip", "Duration (sec)", "Destination", "Post copy", "Status"], ...approved.flatMap((clip) => chosen.map((destination) => [clip.local ? "Your new clip" : `Clip ${clip.order}`, Number(clip.duration).toFixed(1), destination.name, clip.copy, "Dry run · queued"]))];
-  const csv = rows.map((row) => row.map((cell) => `"${String(cell).replace(/"/g, '""')}"`).join(",")).join("\r\n");
-  const url = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = "ezprop-queue.csv";
-  link.click();
-  URL.revokeObjectURL(url);
-  showToast("Queue CSV downloaded.");
+function tick() {
+  if (playingCut && source.currentTime >= cut.end) source.currentTime = cut.start;
+  keepInView(source.currentTime);
+  showTime();
+  if (recording) drawPreview();
+  recording?.check();
+  if (!source.paused) requestAnimationFrame(tick);
+}
+
+source.addEventListener("play", () => {
+  for (const other of document.querySelectorAll(".ez-player.is-playing video")) other.pause();
+  $("play").classList.add("is-playing");
+  $("play").setAttribute("aria-label", "Pause");
+  requestAnimationFrame(tick);
+});
+source.addEventListener("pause", () => {
+  $("play").classList.remove("is-playing");
+  $("play").setAttribute("aria-label", "Play");
+});
+// Frames stop arriving when the tab is hidden, but time updates do not.
+source.addEventListener("timeupdate", () => recording?.check());
+source.addEventListener("seeked", showTime);
+// A video can report that it is loaded or has moved before it has a picture, so draw when a frame really arrives.
+(function onFrame() {
+  drawPreview();
+  source.requestVideoFrameCallback(onFrame);
+})();
+$("clip-grid").addEventListener("play", () => recording || source.pause(), true);
+
+const volume = document.querySelector(".preview-volume input");
+const setVolume = () => { source.volume = volume.valueAsNumber / 100; };
+volume.addEventListener("input", setVolume);
+setVolume();
+
+document.addEventListener("keydown", event => {
+  if (!length || recording || event.ctrlKey || event.metaKey || event.altKey) return;
+  if (event.target.closest("input, textarea, button, a")) return;
+  const key = event.key.toLowerCase();
+  if (key === " ") togglePlay();
+  else if (key === "i") setCut("start", source.currentTime);
+  else if (key === "o") setCut("end", source.currentTime);
+  else return;
+  event.preventDefault();
 });
 
-$("#sort-button").addEventListener("click", () => showToast("Showing the model's strongest moments first."));
-$("#help-button").addEventListener("keydown", (event) => { if (event.key === "Escape") $("#about-dialog").close(); });
-render();
+/* ---------- Picture: the preview canvas is also what gets recorded ---------- */
+
+function wrap(text, width) {
+  const lines = [];
+  for (const word of text.split(/\s+/)) {
+    const longer = `${lines.at(-1)} ${word}`;
+    if (lines.length && picture.measureText(longer).width <= width) lines[lines.length - 1] = longer;
+    else lines.push(word);
+  }
+  return lines;
+}
+
+function drawPreview() {
+  if (!source.videoWidth) return;
+  const {width, height} = preview;
+  const zoom = Math.max(width / source.videoWidth, height / source.videoHeight);
+  const [drawnWidth, drawnHeight] = [source.videoWidth * zoom, source.videoHeight * zoom];
+  picture.drawImage(source, (width - drawnWidth) / 2, (height - drawnHeight) / 2, drawnWidth, drawnHeight);
+  const caption = $("clip-caption").value.trim().toLocaleUpperCase();
+  if (!caption) return;
+
+  const room = width - 110;
+  let size = 60;
+  let lines;
+  do {
+    size -= 2;
+    picture.font = `700 ${size}px Arial, sans-serif`;
+    lines = wrap(caption, room);
+  } while (size > 22 && (lines.length > 4 || lines.some(line => picture.measureText(line).width > room)));
+  Object.assign(picture, {textAlign: "center", lineJoin: "round", lineWidth: 9, strokeStyle: "#101210", fillStyle: "#fff"});
+  lines.forEach((line, index) => {
+    const y = height * .77 - (lines.length - 1 - index) * size * 1.16;
+    picture.strokeText(line, width / 2, y, room);
+    picture.fillText(line, width / 2, y, room);
+  });
+}
+
+$("clip-caption").addEventListener("input", () => {
+  if (canRecord) $("cut-problem").textContent = "";
+  drawPreview();
+});
+
+/* ---------- Recording ---------- */
+
+function showRecording(active) {
+  $("desk").inert = $("bar-tools").inert = $("cut-fields").disabled = active;
+  $("create-clip").hidden = active;
+  $("rendering").hidden = !active;
+  $("rendered").style.transform = "scaleX(0)";
+  document.body.classList.toggle("is-recording", active);
+}
+
+async function recordCut(job) {
+  const {start, end} = cut;
+  const chunks = [];
+  const stream = new MediaStream([...preview.captureStream(30).getVideoTracks(), ...source.captureStream().getAudioTracks()]);
+  const preferred = "video/webm;codecs=vp9,opus";
+  const recorder = new MediaRecorder(stream, {mimeType: MediaRecorder.isTypeSupported(preferred) ? preferred : "video/webm"});
+  const stop = () => recorder.state !== "inactive" && recorder.stop();
+  let timer;
+  try {
+    await new Promise((resolve, reject) => {
+      recorder.ondataavailable = ({data}) => data.size && chunks.push(data);
+      recorder.onstop = resolve;
+      recorder.onerror = ({error}) => reject(error);
+      timer = setTimeout(() => reject(new Error("Recording timed out.")), (end - start) * 2500);
+      job.stop = stop;
+      job.check = () => {
+        $("rendered").style.transform = `scaleX(${clamp((source.currentTime - start) / (end - start), 0, 1)})`;
+        if (source.currentTime >= end || source.ended) stop();
+      };
+      recorder.start(250);
+      source.play().catch(error => job.cancelled || reject(error));
+    });
+  } finally {
+    clearTimeout(timer);
+    source.pause();
+    stop();
+    stream.getTracks().forEach(track => track.stop());
+  }
+  return new Blob(chunks, {type: "video/webm"});
+}
+
+$("cut-form").addEventListener("submit", async event => {
+  event.preventDefault();
+  if (recording || !canRecord) return;
+  const caption = $("clip-caption").value.trim();
+  if (!caption) {
+    $("cut-problem").textContent = "Add a caption for the clip.";
+    $("clip-caption").focus();
+    return;
+  }
+  const job = recording = {cancelled: false, check() {}, stop() {}};
+  playingCut = false;
+  source.pause();
+  showRecording(true);
+  $("cancel").focus();
+  try {
+    await seek(source, cut.start);
+    drawPreview();
+    const still = Object.assign(document.createElement("canvas"), {width: 108, height: 192});
+    still.getContext("2d").drawImage(preview, 0, 0, 108, 192);
+    const blob = job.cancelled ? null : await recordCut(job);
+    if (job.cancelled) return;
+    addClip({...cut, url: URL.createObjectURL(blob), still: still.toDataURL("image/jpeg", .8), copy: caption, from: $("source-name").textContent});
+  } catch (error) {
+    console.error(error);
+    $("cut-problem").textContent = "The browser could not record this clip. Try again.";
+  } finally {
+    recording = null;
+    showRecording(false);
+  }
+});
+
+$("cancel").addEventListener("click", () => {
+  if (!recording) return;
+  recording.cancelled = true;
+  recording.stop();
+});
+
+/* ---------- Clips and the posting list ---------- */
+
+function addClip(details) {
+  const clip = {...details, number: clips.length + 1, decision: null};
+  clips.push(clip);
+  const name = `Clip ${clip.number}`;
+  const card = $("clip-template").content.firstElementChild.cloneNode(true);
+  const video = card.querySelector("video");
+  // Recorded WebM files do not say how long they are until the player has been to the end.
+  video.addEventListener("loadedmetadata", () => {
+    if (Number.isFinite(video.duration)) return;
+    video.addEventListener("durationchange", () => { video.currentTime = 0; }, {once: true});
+    video.currentTime = Number.MAX_SAFE_INTEGER;
+  }, {once: true});
+  video.dataset.src = clip.url;
+  video.setAttribute("aria-label", name);
+  const toggle = card.querySelector(".ez-player-toggle");
+  toggle.dataset.name = name;
+  toggle.setAttribute("aria-label", `Play ${name}`);
+  card.querySelector(".ez-range").setAttribute("aria-label", `Seek ${name}`);
+  card.querySelector("h3").textContent = name;
+  card.querySelector(".clip-source").textContent = clip.from;
+  card.querySelector(".clip-time").innerHTML = `<b>${timecode(clip.start)}–${timecode(clip.end)}</b> · ${(clip.end - clip.start).toFixed(1)} s`;
+  const copy = card.querySelector("textarea");
+  copy.value = clip.copy;
+  copy.addEventListener("input", () => {
+    clip.copy = copy.value;
+    showPosting();
+  });
+  const choices = card.querySelectorAll("[data-decision]");
+  for (const button of choices) button.addEventListener("click", () => {
+    clip.decision = clip.decision === button.dataset.decision ? null : button.dataset.decision;
+    for (const choice of choices) choice.setAttribute("aria-pressed", choice.dataset.decision === clip.decision);
+    showPosting();
+  });
+  const download = card.querySelector("a");
+  download.href = clip.url;
+  download.download = `ezprop-clip-${clip.number}.webm`;
+  $("clip-grid").prepend(card);
+  $("clips").hidden = false;
+  card.scrollIntoView({behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth", block: "center"});
+}
+
+const approvedClips = () => clips.filter(clip => clip.decision === "Approved");
+
+function showPosting() {
+  const approved = approvedClips();
+  $("posting").hidden = !approved.length;
+  $("download-queue").disabled = !posting.length;
+  $("posting-list").replaceChildren(...approved.map(clip => {
+    const row = document.createElement("li");
+    const name = document.createElement("strong");
+    const copy = document.createElement("p");
+    name.textContent = `Clip ${clip.number}`;
+    copy.textContent = clip.copy;
+    row.append(Object.assign(new Image(), {src: clip.still, alt: ""}), name, copy);
+    return row;
+  }));
+}
+
+for (const name of DESTINATIONS) {
+  const label = document.createElement("label");
+  const box = Object.assign(document.createElement("input"), {type: "checkbox", checked: posting.includes(name)});
+  box.addEventListener("change", () => {
+    posting = DESTINATIONS.filter(item => item === name ? box.checked : posting.includes(item));
+    try {
+      localStorage.setItem(STORE_KEY, JSON.stringify(posting));
+    } catch {
+      // The choice still applies to this visit.
+    }
+    showPosting();
+  });
+  label.append(box, name);
+  $("destinations").append(label);
+}
+
+$("download-queue").addEventListener("click", () => {
+  const rows = [["Clip", "Duration (sec)", "Destination", "Post copy"], ...approvedClips().flatMap(clip =>
+    posting.map(name => [`Clip ${clip.number}`, (clip.end - clip.start).toFixed(1), name, clip.copy]))];
+  const csv = rows.map(row => row.map(cell => `"${cell.replace(/"/g, '""')}"`).join(",")).join("\r\n");
+  // The leading mark makes Excel read accents and emoji correctly.
+  const url = URL.createObjectURL(new Blob(["﻿", csv], {type: "text/csv;charset=utf-8"}));
+  Object.assign(document.createElement("a"), {href: url, download: "ezprop-posting-list.csv"}).click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+});
+
+/* ---------- Choosing a file ---------- */
+
+$("video-file").addEventListener("change", event => {
+  openFile(event.target.files[0]);
+  event.target.value = "";
+});
+$("open-sample").addEventListener("click", () => openVideo("./assets/sample.mp4", "Sample video"));
+
+const carriesFile = event => event.dataTransfer?.types.includes("Files");
+let dragDepth = 0;
+function showDrop(depth) {
+  dragDepth = Math.max(0, depth);
+  $("drop-veil").classList.toggle("is-shown", dragDepth > 0);
+}
+addEventListener("dragenter", event => carriesFile(event) && showDrop(dragDepth + 1));
+addEventListener("dragleave", event => carriesFile(event) && showDrop(dragDepth - 1));
+addEventListener("dragover", event => carriesFile(event) && event.preventDefault());
+addEventListener("drop", event => {
+  if (!carriesFile(event)) return;
+  event.preventDefault();
+  showDrop(0);
+  openFile(event.dataTransfer.files[0]);
+});

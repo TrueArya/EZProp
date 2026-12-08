@@ -1,6 +1,8 @@
 """Keyless discovery from publisher feeds and video archives."""
 
+import math
 import re
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -15,7 +17,7 @@ from xml.etree import ElementTree as ET
 import requests
 
 from publisher_articles import read_article_feed
-from youtube import add_engagement_counts, link_thumbnail, unavailable_reason, video_id, youtube_url
+from youtube import add_engagement_counts, link_thumbnail, unavailable_reason, video_id, video_post_date, youtube_url
 
 FEEDS = {
     "NASA": ("Science & environment", "https://www.nasa.gov/news-release/feed/"),
@@ -248,7 +250,9 @@ def parse_feed(payload, source, topic, base):
                           if link and (candidate := recording_link(public_link(url, link)))), "")
         recording = next((recording_link(candidate) or candidate for link in enclosure_urls
                           if link and (candidate := public_link(url, link))), recording)
-        date = item.findtext("pubDate") or item.findtext(f"{ATOM}published") or item.findtext(f"{ATOM}updated")
+        date = item.findtext("pubDate") or item.findtext(f"{ATOM}published") or item.findtext(
+            "{http://purl.org/dc/elements/1.1/}date"
+        )
         images = [node.get("url", "") for node in item.findall(f".//{MEDIA}thumbnail")]
         images.extend(node.get("url", "") for node in media if
                       node.get("medium") == "image" or node.get("type", "").startswith("image/"))
@@ -258,10 +262,12 @@ def parse_feed(payload, source, topic, base):
         thumbnail = next((image for value in images if value
                           if (image := link_thumbnail(public_link(url, value)))), "")
         statistics = item.find(f".//{MEDIA}statistics")
-        views = statistics.get("views", "") if statistics is not None else ""
-        view_count = int(views) if len(views) <= 20 and views.isdecimal() else None
+        def reported_count(name):
+            value = statistics.get(name, "") if statistics is not None else ""
+            return int(value) if len(value) <= 20 and value.isascii() and value.isdecimal() else None
         stories.append(Story(title, url, source, topic, published_date(date), recording,
-                             thumbnail=thumbnail, view_count=view_count))
+                             thumbnail=thumbnail, view_count=reported_count("views"),
+                             like_count=reported_count("likes")))
     return stories
 
 
@@ -298,7 +304,7 @@ def group_stories(stories):
     groups = []
     titles = []
     seen_urls = set()
-    for story in sorted(stories, key=lambda item: item.published or datetime.min.replace(tzinfo=timezone.utc),
+    for story in sorted(stories, key=lambda item: (item.followed, item.published or datetime.min.replace(tzinfo=timezone.utc)),
                         reverse=True):
         if story.url in seen_urls:
             continue
@@ -319,6 +325,8 @@ def group_stories(stories):
                 thumbnail=existing.thumbnail or story.thumbnail,
                 view_count=story.view_count if use_related_video or (same_recording and existing.view_count is None)
                 else existing.view_count,
+                like_count=story.like_count if use_related_video or (same_recording and existing.like_count is None)
+                else existing.like_count,
                 related=(*existing.related, (story.source, story.url)),
             )
     return groups
@@ -380,14 +388,115 @@ def collect_followed_feeds(followed):
     return stories, unavailable
 
 
-def snapshot_selection(stories, *, recording, limit=3):
-    available = [story for story in stories if bool(story.recording) == recording]
-    selected = available[:limit]
-    # Reserve one spot for new follows, even when preset sources post more often.
-    if not any(story.followed for story in selected):
-        followed = next((story for story in available if story.followed), None)
-        if followed is not None:
-            selected = [*selected[:limit-1], followed]
+# Specific developments get a small boost. Hype adjectives alone earn none.
+STORY_SIGNALS = re.compile(
+    r"\b(?:first[- ]ever|record[- ]breaking|breakthrough|discovers?|discovery|"
+    r"overturns?|new evidence|new footage|footage shows|resigns?|"
+    r"major ruling|rare footage|upset victory)\b", re.IGNORECASE,
+)
+
+
+def valid_count(value):
+    return value if type(value) is int and value >= 0 else None
+
+
+def rank_stories(stories, *, query=(), order="Top stories", now=None):
+    now = now or datetime.now(timezone.utc)
+    if isinstance(query, str):
+        query = query.casefold().split()
+    tokens = set(query)
+    phrase = " ".join(query)
+
+    def score(story):
+        date = story.published
+        if date is not None and date.tzinfo is None:
+            date = date.replace(tzinfo=timezone.utc)
+        age = max(0, (now - date).total_seconds() / 86400) if date else None
+        freshness = 1.0 / (1.0 + age / 2.5) if age is not None else 0.22
+        recency = date.timestamp() if date else float("-inf")
+        title = story.title.casefold()
+        matched = sum(token in title for token in tokens)
+        relevance = 5.0 * matched / len(tokens) if tokens else 0
+        if phrase and phrase in title and len(tokens) > 1:
+            relevance += 1.5
+        # Log counts so big channels and old viral hits do not swamp local or newer posts.
+        views = valid_count(story.view_count)
+        likes = valid_count(story.like_count)
+        popularity = 1.15 * min(1, math.log10(1 + (views or 0)) / 6)
+        popularity += 0.65 * min(1, math.log10(1 + (likes or 0)) / 5)
+        if views is not None and likes is not None:
+            popularity += 0.25 * min(1, likes / max(views, 1) * 20)
+        other_publishers = {source.casefold() for source, _ in story.related
+                            if source.casefold() != story.source.casefold()}
+        significance = min(0.6, 0.22 * len(other_publishers)) + (0.3 if STORY_SIGNALS.search(title) else 0)
+        top = relevance + 3.6 * freshness + popularity * (0.35 + 0.65 * freshness) + significance
+        if order == "Newest":
+            return recency, top
+        if order == "Most viewed":
+            return (views is not None, views or 0, top)
+        if order == "Right-leaning first":
+            return (story.source in RIGHT_LEANING_ARCHIVES, top, recency)
+        return (top, recency)
+
+    return sorted(stories, key=score, reverse=True)
+
+
+MAJOR_NEWS = re.compile(
+    r"\b(?:ceasefire|peace agreement|state of emergency|evacuation orders?|"
+    r"major ruling|supreme court (?:rules|strikes down|blocks|upholds)|"
+    r"(?:president|prime minister|government) (?:resigns?|falls)|"
+    r"earthquake|central bank (?:cuts|raises) rates|record[- ]breaking discovery)\b",
+    re.IGNORECASE,
+)
+
+
+def snapshot_selection(stories, *, recording, limit=3, now=None):
+    if limit < 1:
+        return []
+    now = now or datetime.now(timezone.utc)
+    available = rank_stories((story for story in stories if bool(story.recording) == recording), now=now)
+
+    def age(story):
+        date = story.published
+        if date is None:
+            return None
+        if date.tzinfo is None:
+            date = date.replace(tzinfo=timezone.utc)
+        return (now - date).total_seconds() / 86400
+
+    def important(story):
+        days = age(story)
+        if story.followed or days is None or not -0.25 <= days <= 2:
+            return False
+        sources = {source.casefold() for source, _ in story.related} - {story.source.casefold()}
+        return len(sources) >= 2 or bool(MAJOR_NEWS.search(story.title))
+
+    def duplicate(a, b):
+        if (a.recording or a.url) == (b.recording or b.url) or a.url == b.url:
+            return True
+        terms, previous = story_terms(a.title), story_terms(b.title)
+        return bool(terms and previous and re.findall(r"\d+", a.title) == re.findall(r"\d+", b.title)
+                    and matching_terms(terms, previous))
+
+    # Give recent follows priority, rotating across publishers before repeating one.
+    # Undated fallback uploads are eligible, but dated recent uploads go first.
+    followed = [story for story in available if story.followed and
+                ((days := age(story)) is None or -0.25 <= days <= 7)]
+    followed.sort(key=lambda story: story.published is None)
+
+    # One independent slot for high-signal news; avoid bumping the same story up twice.
+    major = next((story for story in available if important(story)
+                  and not any(duplicate(story, row) for row in followed)), None)
+    selected = [major] if major is not None else []
+    seen_sources = set()
+    for group, distinct in ((followed, True), (followed, False), (available, False)):
+        for story in group:
+            if len(selected) >= limit:
+                return selected
+            name = story.source.casefold()
+            if (not distinct or name not in seen_sources) and not any(duplicate(story, row) for row in selected):
+                selected.append(story)
+                seen_sources.add(name)
     return selected
 
 
@@ -444,12 +553,69 @@ def add_snapshot_details(story):
         return story
 
     counts = add_engagement_counts({"url": youtube_url(identifier)})
-    return replace(
-        story,
-        thumbnail=link_thumbnail(None, identifier),
-        view_count=counts.get("view_count", story.view_count),
-        like_count=counts.get("like_count", story.like_count),
-    )
+    return with_video_metrics(replace(story, thumbnail=story.thumbnail or link_thumbnail(None, identifier)), counts)
+
+
+def with_video_metrics(story, counts):
+    views, likes = (valid_count(counts.get(key)) for key in ("view_count", "like_count"))
+    # An article may embed a video: keep its publication date and label the video counts in the UI.
+    date = published_date(counts.get("post_date")) if story.url == story.recording else None
+    return replace(story, published=date or story.published,
+                   view_count=views if views is not None else story.view_count,
+                   like_count=likes if likes is not None else story.like_count)
+
+
+class DiscoveryMetrics:
+    """Small, cached public YouTube lookups, never block loading the cards."""
+    def __init__(self, ttl=1800):
+        self.ttl = ttl
+        self.lock = Lock()
+        self.executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="ezprop-discovery-metrics")
+        self.entries = OrderedDict()
+
+    @staticmethod
+    def identifier(story):
+        try:
+            return video_id(story.recording)
+        except ValueError:
+            return None
+
+    def start(self, stories):
+        ids = tuple(dict.fromkeys(identifier for story in stories if (identifier := self.identifier(story))))
+        with self.lock:
+            now = monotonic()
+            for identifier in ids:
+                found = self.entries.get(identifier)
+                if found and (not found[1].done() or now - found[0] < self.ttl):
+                    continue
+                if sum(not future.done() for _, future in self.entries.values()) >= 12:
+                    break
+                if len(self.entries) >= 128:
+                    for old, (_, future) in self.entries.items():
+                        if future.done():
+                            del self.entries[old]
+                            break
+                self.entries[identifier] = (now, self.executor.submit(
+                    add_engagement_counts, {"url": youtube_url(identifier)}
+                ))
+        return ids
+
+    def snapshot(self, ids):
+        metrics, pending = {}, False
+        with self.lock:
+            for identifier in ids:
+                entry = self.entries.get(identifier)
+                if entry is None:
+                    continue
+                _, future = entry
+                if not future.done():
+                    pending = True
+                    continue
+                try:
+                    metrics[identifier] = future.result()
+                except Exception:
+                    metrics[identifier] = {}
+        return metrics, pending
 
 
 def snapshot_details(stories):
@@ -479,7 +645,9 @@ def fetch_archive(source, topic, channel, history_tags=(), *, limit=ARCHIVE_SIZE
             title = (entry.get("title") or "").strip()
             url = recording_link(public_link(archive_url, entry.get("url") or ""))
             if url and title and title not in {"[Deleted video]", "[Private video]"}:
-                stories.append(Story(title, url, source, topic, None, url, history_tags=history_tags))
+                stories.append(Story(title, url, source, topic, published_date(video_post_date(entry)), url,
+                                     history_tags=history_tags, view_count=valid_count(entry.get("view_count")),
+                                     like_count=valid_count(entry.get("like_count"))))
     return stories
 
 
@@ -527,9 +695,14 @@ def merge_archive(stories, archives, unavailable_feeds, failures):
         for story in batch:
             if story is not None:
                 existing = catalog.setdefault(story.recording, story)
-                if story.history_tags and existing is not story:
+                if existing is not story:
                     tags = tuple(dict.fromkeys((*existing.history_tags, *story.history_tags)))
-                    catalog[story.recording] = replace(existing, history_tags=tags)
+                    catalog[story.recording] = replace(
+                        existing, history_tags=tags,
+                        published=existing.published or (story.published if existing.url == existing.recording else None),
+                        view_count=existing.view_count if existing.view_count is not None else story.view_count,
+                        like_count=existing.like_count if existing.like_count is not None else story.like_count,
+                    )
     return list(catalog.values()), unavailable_feeds, list(dict.fromkeys(failures[index] for index in sorted(failures)))
 
  

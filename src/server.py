@@ -2,19 +2,23 @@ import argparse
 import getpass
 import os
 import re
+import tempfile
 import threading
 from contextlib import asynccontextmanager
+from functools import lru_cache
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import streamlit as st
+from filelock import FileLock, Timeout
 from starlette.middleware import Middleware
 from starlette.requests import Request
 from starlette.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.routing import Route
 
 from jobs import worker
-from launch_ezprop import INSTANCE
+from social_suggestions import active as shorts_research_active, research_worker
+from launch_ezprop import ALREADY_OPEN, INSTANCE, is_available
 from publishing import read_review
 from workspace import (
     COOKIE, LOCAL_OWNER, PROJECT_ID, SESSION_SECONDS, create_account, local_mode,
@@ -46,38 +50,78 @@ class ProtectUploads:
         await self.app(scope, receive, send)
 
 
+ASSETS = Path(__file__).resolve().parents[1] / "assets"
+STUDIO = ASSETS / "studio"
+ICONS = """<link rel="icon" href="/studio/favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/studio/apple-touch-icon.png">
+<link rel="manifest" href="/studio/manifest.webmanifest">
+<meta name="theme-color" content="#141019">
+<link rel="stylesheet" href="/studio/tokens.css">"""
+BOOT = """<div id="ez-boot" role="status" aria-label="Opening EZProp"><svg viewBox="0 0 64 64" aria-hidden="true">
+<g stroke-width="5" stroke-linejoin="round">
+<path class="keep" d="M13 11.5 32.2 22.4 22.6 47 13 52.5Z" fill="#FFC4A3" stroke="#FFC4A3"/>
+<path class="cut" d="M43 24.6 55.5 32 32.6 45.4Z" fill="#CDBDF8" stroke="#CDBDF8"/></g></svg></div>"""
+
+
+@lru_cache
+def studio_page():
+    """Streamlit's own page with EZProp's identity, so nothing unbranded flashes before the app connects."""
+    page = Path(st.__file__).with_name("static").joinpath("index.html").read_text(encoding="utf-8")
+    page = page.replace("<title>Streamlit</title>", "<title>EZProp</title>")
+    page = page.replace('<link rel="shortcut icon" href="./favicon.png" />', "")
+    page = page.replace("</head>", f"""{ICONS}
+<script defer src="/studio/media.js"></script>
+<script defer src="/studio/studio.js"></script>
+</head>""")
+    # Streamlit appends its styles to the head while it runs. Styles in the body come later, so EZProp's win ties.
+    return page.replace('<div id="root"></div>', f"""<div id="root"></div>
+<link rel="stylesheet" href="/studio/media.css">
+<link rel="stylesheet" href="/studio/studio.css">
+{BOOT}""")
+
+
+def studio(request):
+    if request_owner(request) is None:
+        return RedirectResponse("/account/login")
+    return HTMLResponse(studio_page(), headers={"Cache-Control": "no-cache"})
+
+
+def static_file(root, asset):
+    path = (root / asset).resolve()
+    if not path.is_relative_to(root) or not path.is_file():
+        return Response(status_code=404)
+    media_type = "application/manifest+json" if path.suffix == ".webmanifest" else None
+    return FileResponse(path, media_type=media_type,
+                        headers={"Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff"})
+
+
+def studio_asset(request):
+    return static_file(STUDIO, request.path_params["asset"])
+
+
+def favicon(request):
+    return static_file(STUDIO, "favicon.ico")
+
+
 def login_page(message="", status=200):
     error = f'<p role="alert">{message}</p>' if message else ""
     return HTMLResponse(f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Sign in · EzProp</title>
-<style>
-  * {{box-sizing:border-box}}
-  body {{margin:0;min-height:100svh;padding:clamp(2rem,12vh,8rem) 1rem 2rem;color-scheme:dark;
-    background:radial-gradient(ellipse at 74% 0%,#283744,transparent 65%),#11151f;
-    color:#eef2fa;font:1rem system-ui,sans-serif}}
-  main {{width:min(100%,27rem);margin:auto;padding:clamp(1.25rem,5vw,2.5rem);
-    background:#191f2c;border:1px solid #343e50;border-radius:1.25rem;box-shadow:0 20px 48px #0a101d66}}
-  h1 {{margin:0 0 1.5rem;letter-spacing:-.045em}} label {{display:block;margin-top:1rem}}
-  input,button {{width:100%;padding:.75rem .85rem;border:1px solid #343e50;border-radius:.7rem;font:inherit}}
-  input {{margin-top:.35rem;background:#202838;color:inherit}}
-  input:autofill {{box-shadow:0 0 0 1000px #202838 inset}}
-  input:-webkit-autofill {{box-shadow:0 0 0 1000px #202838 inset;-webkit-text-fill-color:#eef2fa}}
-  button {{margin-top:1.5rem;background:linear-gradient(115deg,#a2eed8,#75e2bf);
-    color:#103127;font-weight:700;cursor:pointer}}
-  button:hover {{box-shadow:0 4px 20px #75e2bf52}}
-  :focus-visible {{outline:2px solid #75e2bf;outline-offset:3px}}
-  ::selection {{color:#103127;background:#75e2bf}}
-  @media (prefers-reduced-motion:no-preference) {{button {{transition:box-shadow 180ms ease-out}}}}
-  [role=alert] {{color:#ffb4ae}}
-</style></head><body><main><h1>Sign in to EzProp</h1>{error}
+<title>Sign in · EZProp</title>
+{ICONS}
+<link rel="stylesheet" href="/studio/controls.css">
+<link rel="stylesheet" href="/studio/login.css">
+</head><body><main>
+<img class="mark" src="/studio/mark.svg" alt="" width="56" height="56">
+<h1>Sign in to EZProp</h1>{error}
 <form method="post">
-  <label>Username<input name="username" autocomplete="username" maxlength="128" required></label>
-  <label>Password<input name="password" type="password" autocomplete="current-password" maxlength="128" required></label>
-  <button>Sign in</button>
-</form></main></body></html>""", status_code=status, headers={
+  <label class="ez-field">Username<input name="username" autocomplete="username" maxlength="128" required autofocus></label>
+  <label class="ez-field">Password<input name="password" type="password" autocomplete="current-password" maxlength="128" required></label>
+  <button class="ez-button is-primary">Sign in</button>
+</form></main><img class="art" src="/studio/hero.svg" alt=""></body></html>""", status_code=status, headers={
         "Cache-Control": "no-store",
-        "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
+        "Content-Security-Policy": "default-src 'none'; style-src 'self'; img-src 'self' data:; manifest-src 'self'; "
+                                   "form-action 'self'; frame-ancestors 'none'",
     })
 
 
@@ -141,11 +185,7 @@ def media(request: Request):
 def clip_editor(request):
     if not local_mode():
         return Response(status_code=404)
-    root = (Path(__file__).resolve().parents[1] / "assets/clip_editor").resolve()
-    path = (root / (request.path_params["asset"] or "index.html")).resolve()
-    if not path.is_relative_to(root) or not path.is_file():
-        return Response(status_code=404)
-    return FileResponse(path, headers={"X-Content-Type-Options": "nosniff"})
+    return static_file(ASSETS / "clip_editor", request.path_params["asset"] or "index.html")
 
 
 @asynccontextmanager
@@ -153,10 +193,18 @@ async def lifespan(app):
     stop = threading.Event()
     thread = threading.Thread(target=worker, args=(stop,), daemon=True, name="ezprop-jobs")
     thread.start()
+    if shorts_research_active():
+        threading.Thread(target=research_worker, args=(stop,), daemon=True, name="ezprop-shorts-research").start()
     try:
         yield
     finally:
         stop.set()
+
+
+def busy_port():
+    print("error: ezprop already open")
+    print(f"Error code: {ALREADY_OPEN}")
+    return ALREADY_OPEN
 
 
 def main():
@@ -185,19 +233,34 @@ def main():
         config.update({"browser.serverAddress": parts.hostname, "browser.serverPort": parts.port or 443})
     os.environ["EZPROP_SERVER"] = "1"
     os.environ["EZPROP_LOCAL"] = "1" if args.local else "0"
-    st.App(
-        Path(__file__).with_name("app.py"),
-        lifespan=lifespan,
-        middleware=[Middleware(ProtectUploads)],
-        routes=[
-            Route("/account/login", login),
-            Route("/account/login", login_submit, methods=["POST"]),
-            Route("/private-media/{project}/{clip}", media),
-            Route("/ezprop-launch", launcher_status),
-            Route("/clip-editor/{asset:path}", clip_editor),
-        ],
-    ).run(config=config)
+    # Hold the startup lock for the server's lifetime. A duplicate must not
+    # enter Streamlit lifespan or claim jobs if it cannot own this port.
+    port_lock = FileLock(str(Path(tempfile.gettempdir()) / f"ezprop-loopback-{args.port}.lock"))
+    try:
+        port_lock.acquire(timeout=0)
+    except Timeout:
+        return busy_port()
+    try:
+        if not is_available(args.port):
+            return busy_port()
+        st.App(
+            Path(__file__).with_name("app.py"),
+            lifespan=lifespan,
+            middleware=[Middleware(ProtectUploads)],
+            routes=[
+                Route("/", studio),
+                Route("/favicon.ico", favicon),
+                Route("/studio/{asset:path}", studio_asset),
+                Route("/account/login", login),
+                Route("/account/login", login_submit, methods=["POST"]),
+                Route("/private-media/{project}/{clip}", media),
+                Route("/ezprop-launch", launcher_status),
+                Route("/clip-editor/{asset:path}", clip_editor),
+            ],
+        ).run(config=config)
+    finally:
+        port_lock.release()
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

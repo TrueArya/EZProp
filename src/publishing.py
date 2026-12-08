@@ -26,14 +26,20 @@ def review_decision(saved):
     return {"Skipped": "Rejected", None: "Waiting", "Needs review": "Waiting"}.get(decision, decision)
 
 
-def save_review(project, clip_id, decision, copy, *, expected=None):
+def save_review(project, clip_id, decision, copy, *, expected=None, title=None, hashtags=None):
     with REVIEW_LOCK:
         review = read_review(project)
         key = str(clip_id)
         saved = review["clips"].get(key, {})
         if expected is not None and review_decision(saved) != expected:
             return False
-        review["clips"][key] = {"decision": decision, "copy": copy.strip()}
+        review["clips"][key] = {**saved, "decision": decision, "copy": copy.strip()}
+        if title is not None:
+            review["clips"][key]["title"] = " ".join(title.split())[:100].strip()
+        if hashtags is not None:
+            review["clips"][key]["hashtags"] = " ".join(hashtags.split())[:160].strip()
+        if decision == "Waiting":
+            review["clips"][key].pop("rejected_at", None)
         if decision in {"Rejected", "Trash"}:
             review["clips"][key]["rejected_at"] = saved.get("rejected_at", time.time())
         write_json(project / "review.json", review)

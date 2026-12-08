@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 
 from pipeline import (
     FPS, RENDER_VERSION, ClipSettings, ExportSettings, animated_captions, caption_cues,
-    candidate_text, candidate_windows, clip_file, process, rank, ranking_batches, read_json,
+    candidate_text, candidate_windows, clip_file, cut_with_context, process, rank, ranking_batches, read_json,
     render_is_current, render_marker, sentences, write_json,
 )
 from pipeline import llm
@@ -40,9 +40,9 @@ class RankingTest(unittest.TestCase):
         words = [[0, 6, "No vote has taken place."], [10, 16, "A measure was proposed."]]
         proposals = [
             {"id": 2, "reason": "Proposal.", "copy": "A measure was proposed.",
-             "required_context": ["No vote has taken place."]},
+             "context_ids": [1]},
             {"id": 1, "reason": "Clear status.", "copy": "The speaker says there was no vote.",
-             "required_context": ["No vote has taken place."], "hook": "What happened?"},
+             "context_ids": [1], "hook": "What happened?"},
         ]
         with patch("pipeline.llm", return_value=proposals) as model:
             picks = rank(words, 20, lambda _: None, ClipSettings(5, 8, 2, ideology="Fascism"))
@@ -52,6 +52,17 @@ class RankingTest(unittest.TestCase):
         self.assertEqual(picks[0]["required_context"], ["No vote has taken place."])
         self.assertEqual(picks[0]["presentation"]["hook"], "What happened?")
         self.assertEqual(picks[0]["start"], 0)
+
+    def test_short_source_context_ids_become_exact_transcript_not_model_text(self):
+        words = [[0, 6, "A proposal was made."], [7, 13, "No vote was held."]]
+        proposals = [{"id": 1, "reason": "Unverified.", "copy": "Watch this.",
+                      "context_ids": ["No vote was held."]},
+                     {"id": 2, "reason": "Clear status.", "copy": "No vote.",
+                      "context_ids": [2, 2]}]
+        with patch("pipeline.llm", return_value=proposals):
+            selected = rank(words, 15, lambda _: None, ClipSettings(5, 8, 2))
+        self.assertEqual([c["id"] for c in selected], [2])
+        self.assertEqual(selected[0]["required_context"], ["No vote was held."])
 
     def test_uses_configured_length_bounds_and_maximum_clip_count(self):
         words = [[0, 6, "A short clip."], [10, 16, "A second one."]]
@@ -80,7 +91,7 @@ class RankingTest(unittest.TestCase):
     def test_ranks_vetted_sections_together_and_writes_copy_once(self):
         words = [[i * 8, (i + 1) * 8, f"Sentence {i + 1}."] for i in range(28)]
         with patch("pipeline.RANKING_BATCH_WINDOWS", 24), patch("pipeline.llm", side_effect=[
-            [{"id": 1, "reason": "First cut.", "required_context": ["Sentence 1."]},
+            [{"id": 1, "reason": "First cut.", "context_ids": [1]},
              {"id": 2, "reason": "An overlapping cut."}],
             [{"id": 25, "reason": "Second cut.", "required_context": []}],
             [{"id": 25, "copy": "Second story.", "hook": "Listen to this."}],
@@ -102,7 +113,7 @@ class RankingTest(unittest.TestCase):
         with TemporaryDirectory() as temporary:
             checkpoint = Path(temporary) / "ranking-progress.json"
             with patch("pipeline.llm", side_effect=[
-                [{"id": 1, "reason": "The first cut.", "required_context": ["Sentence 1."]}],
+                [{"id": 1, "reason": "The first cut.", "context_ids": [1]}],
                 OSError("Provider disconnected"),
             ]):
                 with self.assertRaisesRegex(OSError, "Provider disconnected"):
@@ -148,6 +159,46 @@ class RankingTest(unittest.TestCase):
 
         self.assertEqual(len(selected), 20)
         self.assertEqual(len({clip["id"] for clip in selected}), 20)
+
+    def test_short_source_retries_out_of_range_refs_with_specific_feedback(self):
+        words = [[0, 6, "The question was about timing."], [10, 16, "Friday is the deadline."]]
+        with patch("pipeline.llm", side_effect=[
+            [{"id": 2, "reason": "Answer.", "copy": "Friday.", "context_ids": [1]}],
+            [{"id": 2, "reason": "Clear answer.", "copy": "Friday.", "context_ids": [2]}],
+        ]) as model:
+            result = rank(words, 20, lambda _: None, ClipSettings(5, 8, 1))
+        self.assertEqual(result[0]["required_context"], ["Friday is the deadline."])
+        self.assertIn("Cut 2 only contains sentences 2 to 2.", model.call_args.args[0])
+
+    def test_duration_margin_keeps_close_misses_but_prefers_requested_length(self):
+        settings = ClipSettings(10, 20)
+        for end in (9.2, 21.6):
+            self.assertEqual(len(candidate_windows([(0, end, "A finished thought.")], 30, settings)), 1)
+        for end in (8.5, 22.5):
+            self.assertEqual(candidate_windows([(0, end, "Outside margin.")], 30, settings), [])
+        rows = [(0, 19, "In range."), (19.5, 21, "A little longer.")]
+        self.assertEqual(candidate_windows(rows, 30, settings)[0]["last_sentence"], 0)
+        self.assertEqual(candidate_windows([(0, 109, "Outside cap.")], 120, ClipSettings(15, 105)), [])
+
+    def test_nearby_context_is_physically_included_in_the_selected_clip(self):
+        words = [[0, 1.8, "No vote yet."], [2, 21, "The committee made a proposal."]]
+        with patch("pipeline.llm", return_value=[
+            {"id": 2, "reason": "Proposal and status.", "copy": "No vote yet.", "context_ids": [1]},
+        ]):
+            picks = rank(words, 25, lambda _: None, ClipSettings(10, 20, 1))
+        self.assertEqual(picks[0]["start"], 0)
+        self.assertGreater(picks[0]["end"], 20 * FPS)
+        self.assertIn("No vote yet.", picks[0]["excerpt"])
+        self.assertEqual(picks[0]["required_context"], ["No vote yet."])
+
+    def test_context_expansion_respects_duration_and_total_margin(self):
+        rows = [(0, 1, "Question."), (1.5, 21.2, "Answer."), (21.5, 23, "Qualification.")]
+        window = {"id": 1, "start": 42, "end": 641, "first_sentence": 1, "last_sentence": 1,
+                  "excerpt": "Answer."}
+        self.assertIsNone(cut_with_context(window, rows, [1, 3], 25, ClipSettings(10, 25)))
+        self.assertIsNone(cut_with_context(window, rows, [3], 25, ClipSettings(10, 19)))
+        self.assertIsNone(cut_with_context(window, rows, [4], 25, ClipSettings(10, 25)))
+        self.assertIsNone(cut_with_context(window, rows, [3], 22, ClipSettings(10, 25)))
 
     def test_keeps_zero_clips_when_the_model_finds_no_good_moments(self):
         with patch("pipeline.llm", return_value=[]) as model:
@@ -231,6 +282,28 @@ class CaptionTest(unittest.TestCase):
         turns = ((0, 7), (0.18, 0), (0.24, 7), (0.54, None), (0.61, 0), (1.05, 7), (1.25, 3))
         cues = list(caption_cues(words, 10, 12, turns))
         self.assertEqual(cues, [(number, [word]) for number, word in zip((1, None, 2, 1, 3), words)])
+
+    def test_auto_speaker_colors_require_two_substantial_voices(self):
+        auto = ExportSettings(auto_speaker_colors=True)
+        words = [(0.15, 0.45, "First"), (0.55, 0.9, "voice"),
+                 (1.2, 1.5, "Next"), (1.65, 1.98, "voice")]
+        both = animated_captions(words, 0, 2.5, auto, ((0, 1), (1.1, 2)))
+        self.assertIn(r"{\1c&H7575FF&}", both)
+        self.assertIn(r"{\1c&HFFB774&}", both)
+        base = animated_captions(words, 0, 2.5)
+        for turns in (((0, 1),), ((0, 1), (1.8, 2)), ((0, 1), (1.1, 2), (2.2, 3)), ()):
+            self.assertEqual(animated_captions(words, 0, 2.5, auto, turns), base)
+
+    def test_auto_changes_render_marker_without_invalidating_existing_off_and_on(self):
+        off = render_marker(ExportSettings())
+        on = render_marker(ExportSettings(speaker_colors=True))
+        auto = render_marker(ExportSettings(auto_speaker_colors=True))
+        self.assertNotIn("auto_speaker_colors", off["export"])
+        self.assertNotIn("auto_speaker_colors", on["export"])
+        self.assertTrue(auto["export"]["auto_speaker_colors"])
+        self.assertNotEqual(auto, on)
+        self.assertEqual(ExportSettings.from_saved({"speaker_colors": True}).speaker_color_mode, "On")
+        self.assertEqual(ExportSettings.from_saved({}).speaker_color_mode, "Off")
 
     def test_saved_colors_are_carried_over_to_numbered_speakers(self):
         export = ExportSettings.from_saved({"left_speaker_color": "#AABBCC", "right_speaker_color": "#123456"})

@@ -36,6 +36,7 @@ class SidebarTest(unittest.TestCase):
             [self.story, Story("Test article", "https://example.com/news", "Test publisher", "Economics", None)], [],
         )))
         self.enterContext(patch("feeds.collect_followed_feeds", return_value=([], [])))
+        self.enterContext(patch("feeds.add_engagement_counts", return_value={}))
         cache_data.clear()
         cache_resource.clear()
 
@@ -74,6 +75,30 @@ class SidebarTest(unittest.TestCase):
             "project": project.name, "clip": "clip-01.mp4",
         }, "query_string": b"download=1" if download else b""}))
 
+    def test_social_fields_save_and_reopen_without_replacing_caption(self):
+        project = self.source("b")
+        picks = read_json(project / "picks.json")
+        picks[0].update(title="A solar eclipse", excerpt="A solar eclipse passed by")
+        write_json(project / "picks.json", picks)
+        self.enterContext(patch("social_suggestions.topic_hashtags", return_value=["#SolarEclipse"]))
+        app = self.app()
+        self.click(app, "Needs review", sidebar=True)
+        fields = {x.label: x for x in app.text_input}
+        self.assertEqual(fields["Suggested title"].value, "A solar eclipse")
+        # Save a deliberate blank rather than reintroducing the research suggestion.
+        fields["Suggested title"].set_value("My edited title")
+        fields["Suggested hashtags"].set_value("")
+        next(x for x in app.text_area if x.label == "Suggested caption").set_value("My edited caption")
+        self.click(app, "Save edits")
+        result = read_review(project)["clips"]["1"]
+        self.assertEqual((result["decision"], result["title"], result["copy"], result["hashtags"]),
+                         ("Waiting", "My edited title", "My edited caption", ""))
+        self.click(app, "Approve")
+        self.assertEqual(read_review(project)["clips"]["1"], {**result, "decision": "Approved"})
+        self.click(app, "Approved", sidebar=True)
+        self.assertIn("My edited title", [element.value for element in app.text])
+        self.assertIn("My edited caption", [element.value for element in app.text])
+
     def test_discover_refresh_bypasses_cache_and_adds_new_items(self):
         from unittest.mock import Mock
 
@@ -91,6 +116,22 @@ class SidebarTest(unittest.TestCase):
             self.click(app, "Refresh")
             self.assertIn(fresh.title, [item.value for item in app.text])
             self.assertEqual(feed.call_count, 2)
+
+    def test_automatic_publisher_rank_and_follow(self):
+        from discovery_publishers import Publisher, load_publishers
+
+        popular = Publisher("UC" + "x" * 22, "Popular channel", sample_views=4500)
+        smaller = Publisher("UC" + "z" * 22, "Smaller channel", sample_views=400)
+        with patch("discovery_publishers.PublisherDirectory.get", return_value=((smaller, popular), 0, False)):
+            app = self.app()
+            self.click(app, "Discover", sidebar=True)
+            next(x for x in app.radio if x.label == "Browse").set_value("Publishers").run()
+            self.assertFalse(app.exception)
+            self.assertEqual([x.value for x in app.text if x.value.startswith("#")],
+                             ["#1 · Popular channel · 4,500 views", "#2 · Smaller channel · 400 views"])
+            self.click(app, "Follow")
+            self.assertEqual(load_publishers(self.root / "followed-publishers.json")[0].channel_id, popular.channel_id)
+            self.assertTrue(any(x.label == "Following" and x.disabled for x in app.button))
 
     def test_deep_follow_adds_public_feed_and_home_snapshot_then_adds_articles(self):
         from discovery_publishers import DeepPublisherResults, Publisher, load_publishers
@@ -160,7 +201,7 @@ class SidebarTest(unittest.TestCase):
             self.assertEqual(len(cards), 3)
             self.assertTrue(any("i.ytimg.com/vi/aBcDeFg1234" in card for card in cards))
             self.assertTrue(any("example.com/photo.jpg" in card for card in cards))
-            self.assertTrue(any("ARTICLE" in card and "<img" not in card for card in cards))
+            self.assertTrue(any("Article" in card and "<img" not in card for card in cards))
             next(widget for widget in app.radio if widget.label == "Browse").set_value("Video archives").run()
             self.assertFalse(app.exception)
             self.await_archive(app, lambda: any("i.ytimg.com/vi/aBcDeFg1234" in node.proto.body for node in app.get("html")))
@@ -221,6 +262,7 @@ class SidebarTest(unittest.TestCase):
         self.assertFalse(app.exception)
         self.assertEqual([item.label for item in app.sidebar.button], [
             "Home", "Discover", "Add video", "Saved videos", "Processing queue", "Needs review", "Approved", "Rejected",
+            "Settings",
         ])
         self.assertTrue(any("Test article" in item.proto.body for item in app.get("html")))
         self.click(app, "Discover", sidebar=True)
@@ -244,6 +286,56 @@ class SidebarTest(unittest.TestCase):
         self.assertEqual(read_json(self.settings)["clips"]["count"], 3)
         self.assertEqual(len(list_jobs("local")), 1)
 
+    def test_speaker_auto_detect_can_be_saved_without_forcing_speaker_colors(self):
+        app = self.app()
+        self.click(app, "Add video", sidebar=True)
+        choice = next(widget for widget in app.selectbox if widget.label == "Speaker colors")
+        self.assertEqual(choice.options, ["Off", "Auto-detect", "On"])
+        choice.set_value("Auto-detect").run()
+        self.assertFalse(app.exception)
+        self.click(app, "Save settings as defaults")
+        export = read_json(self.settings)["export"]
+        self.assertTrue(export["auto_speaker_colors"])
+        self.assertFalse(export["speaker_colors"])
+
+    def test_discover_and_home_show_ranked_stories_with_real_metrics(self):
+        from datetime import datetime, timezone
+        date = datetime.now(timezone.utc)
+        routine = Story("Routine notice", "https://example.org/routine", "Test publisher", "Economics", date)
+        strong = Story("Breakthrough announced", "https://example.org/new", "Test publisher", "Economics", date,
+                       view_count=3500, like_count=0)
+        with patch("feeds.collect_feeds", return_value=([routine, strong], [])):
+            app = self.app()
+            cards = [item.proto.body for item in app.get("html") if 'class="snapshot-item"' in item.proto.body]
+            self.assertIn(strong.title, cards[0])
+            self.assertIn("3,500 views", cards[0])
+            self.assertIn("0 likes", cards[0])
+            self.assertNotIn("snapshot-metrics", cards[1])
+            self.click(app, "Discover", sidebar=True)
+            app.radio(key="find-content-show").set_value("Story leads").run()
+            self.assertFalse(app.exception)
+            shown = [item.value for item in app.text]
+            self.assertLess(shown.index(strong.title), shown.index(routine.title))
+            self.assertTrue(any("Posted" in item.value and "3,500 views" in item.value and "0 likes" in item.value
+                                for item in app.caption))
+
+    def test_settings_save_when_changed_and_apply_to_new_videos(self):
+        app = self.app()
+        self.click(app, "Settings", sidebar=True)
+        self.assertFalse(self.settings.exists())
+        app.slider[0].set_value((20, 20)).run()
+        self.assertEqual(len(app.error), 1)
+        self.assertFalse(self.settings.exists())
+        app.slider[0].set_value((20, 45)).run()
+        app.slider[1].set_value(7).run()
+        app.toggle(key="auto_clean_rejected").set_value(True).run()
+        self.assertFalse(app.exception)
+        saved = read_json(self.settings)
+        self.assertEqual((saved["clips"]["minimum"], saved["clips"]["maximum"], saved["clips"]["count"]), (20, 45, 7))
+        self.assertTrue(saved["auto_clean_rejected"])
+        self.click(app, "Add video", sidebar=True)
+        self.assertEqual(app.slider[1].value, 7)
+
     def test_home_snapshot_shows_public_video_counts_and_thumbnails(self):
         article = Story("Test article", "https://example.com/news", "Test publisher", "Economics", None,
                         thumbnail="https://example.com/photo.jpg")
@@ -265,14 +357,123 @@ class SidebarTest(unittest.TestCase):
             self.assertEqual(app.text_input(key="add_source_url").value, video.recording)
 
     @unittest.skipUnless((APP.parents[1] / "assets/sample.mp4").is_file(), "sample media is unavailable")
-    def test_sample_opens_add_source_without_queueing(self):
+    def test_movie_discovery_starters_and_import_handoff(self):
+        app = self.app()
+        self.click(app, "Discover", sidebar=True)
+        self.assertEqual([item.value for item in app.caption if item.value in
+                          {"Westerns", "War films", "Heroic epics"}][:3],
+                         ["Westerns", "War films", "Heroic epics"])
+        self.click(app, "Browse movie clips")
+        self.assertFalse(app.exception)
+        self.assertFalse(any(widget.label == "Movie topic" for widget in app.selectbox))
+        self.assertIn("The Mummy: Imhotep", [item.value for item in app.text])
+        entry = next(button for button in app.button if button.key == "movie-use-YL_90r0J120")
+        entry.click().run()
+        self.assertFalse(app.exception)
+        self.assertEqual(app.text_input(key="add_source_url").value,
+                         "https://www.youtube.com/watch?v=YL_90r0J120")
+        self.assertEqual(list_jobs("local"), [])
+
+    def test_movie_discovery_custom_search_shows_matching_scene(self):
+        with patch("movie_discovery.discover_movie_clips", return_value=[
+            {"url": "https://www.youtube.com/watch?v=aaaaaaa0001", "title": "Cleopatra movie scene",
+             "channel": "Test studio", "view_count": 1234, "like_count": 0},
+        ]) as search:
+            app = self.app()
+            self.click(app, "Discover", sidebar=True)
+            next(r for r in app.radio if r.label == "Browse").set_value("Movie clips").run()
+            next(box for box in app.text_input if box.label == "Film or scene (optional)").set_value("Cleopatra")
+            self.click(app, "Find movie clips")
+            search.assert_called_once_with("Custom topic or film", "Cleopatra")
+            self.assertIn("Cleopatra movie scene", [item.value for item in app.text])
+            self.assertTrue(any("1,234 views" in item.value and "0 likes" in item.value for item in app.caption))
+
+    def test_online_sample_prefills_youtube_without_queueing(self):
+        self.source("a")
         app = self.app()
         self.click(app, "Try a sample")
+        self.assertEqual(app.radio(key="source_method").value, "Link")
+        self.assertEqual(app.text_input(key="add_source_url").value,
+                         "https://www.youtube.com/watch?v=pRSaSwbiMhE")
+        self.assertEqual(list_jobs("local"), [])
+
+    def test_selected_sample_prefills_an_existing_local_excerpt(self):
+        sample = self.root / "selected-sample.mp4"
+        sample.write_bytes(b"Local sample")
+        app = self.app()
+        self.click(app, "Try a sample")
+        self.assertEqual(app.radio(key="source_method").value, "Local path")
+        self.assertEqual(app.text_input(key="local_video_path").value, str(sample))
+        self.assertEqual(app.text_input(key="add_source_url").value,
+                         "https://www.youtube.com/watch?v=pRSaSwbiMhE&t=84s")
+        self.assertEqual(list_jobs("local"), [])
+
+    def test_sample_opens_add_source_without_queueing(self):
+        app = self.app()
+        self.click(app, "Try offline sample")
         self.assertEqual(app.radio[0].value, "Sample")
         self.assertEqual(list_jobs("local"), [])
         self.click(app, "Generate clips")
         job = claim_job()
         self.assertEqual((job["kind"], job["label"]), ("local", "sample.mp4"))
+
+    def test_queue_shows_completed_by_default_and_links_to_needs_review(self):
+        first = self.source("a")
+        finished = enqueue("local", "render", "Finished example", {}, project=first.name)
+        with database() as db:
+            db.execute("UPDATE jobs SET state='complete', message='Clips ready' WHERE id=?", (finished,))
+        app = self.app()
+        self.click(app, "Processing queue", sidebar=True)
+        toggle = app.toggle(key="show_completed_jobs")
+        self.assertTrue(toggle.value)
+        self.assertIn("Finished example", "\n".join(element.proto.body for element in app.get("html")))
+        self.assertEqual(app.button(key=f"job-source-{finished}").label, "Video details")
+
+        toggle.set_value(False).run()
+        self.assertFalse(app.exception)
+        self.assertNotIn("Finished example", "\n".join(element.proto.body for element in app.get("html")))
+        self.assertEqual(app.button(key="queue-review-clips").label, "Review clips")
+        self.click(app, "Review clips")
+        self.assertEqual([entry.value for entry in app.title], ["Clips to review"])
+        self.assertIn("Example a", "\n".join(element.proto.body for element in app.get("html")))
+
+    def test_saved_video_details_and_clip_review_go_to_separate_pages(self):
+        first = self.source("a", 2)
+        self.source("b")
+        save_review(first, 2, "Approved", "Already reviewed")
+        app = self.app()
+        self.click(app, "Saved videos", sidebar=True)
+        self.assertEqual(app.button(key=f"open-{first.name}").label, "Video details")
+        self.assertEqual(app.button(key=f"delete-{first.name}").label, "Move to Trash")
+        app.button(key=f"open-{first.name}").click().run()
+        self.assertFalse(app.exception)
+        self.assertEqual(app.session_state["page"], "Review")
+        self.assertEqual(app.session_state["source_selection"], first.name)
+
+        self.click(app, "Saved videos", sidebar=True)
+        review_button = app.button(key=f"review-{first.name}")
+        self.assertEqual(review_button.label, "Review clips")
+        review_button.click().run()
+        self.assertFalse(app.exception)
+        field = next(widget for widget in app.text_area if widget.label == "Suggested caption")
+        self.assertEqual(field.value, "Example copy")
+        self.assertEqual(app.session_state["page"], "Waiting")
+        self.assertEqual([entry.value for entry in app.title], ["Clips to review"])
+        self.assertEqual([b.label for b in app.button].count("Approve"), 1)
+        self.assertIn("Example a", "\n".join(element.proto.body for element in app.get("html")))
+        self.assertNotIn("Example b", "\n".join(element.proto.body for element in app.get("html")))
+        self.click(app, "Show all videos")
+        self.assertEqual([b.label for b in app.button].count("Approve"), 2)
+
+        self.click(app, "Saved videos", sidebar=True)
+        app.button(key=f"review-{first.name}").click().run()
+        next(widget for widget in app.text_area if widget.label == "Suggested caption").set_value("Edited caption")
+        self.click(app, "Approve")
+        self.assertEqual(read_review(first)["clips"]["1"]["copy"], "Edited caption")
+        self.assertIn("No clips from this video are waiting to be reviewed.", [entry.value for entry in app.info])
+        self.click(app, "Saved videos", sidebar=True)
+        self.click(app, "Needs review", sidebar=True)
+        self.assertIn("Example b", "\n".join(element.proto.body for element in app.get("html")))
 
     def test_approved_spans_sources_and_undo_trash_restore_preserve_files(self):
         first, second = self.source("a"), self.source("b")
@@ -296,7 +497,6 @@ class SidebarTest(unittest.TestCase):
         self.click(app, "Needs review", sidebar=True)
         self.click(app, "Reject")
         self.click(app, "Rejected", sidebar=True)
-        self.assertFalse(app.toggle[0].value)
         self.click(app, "Move to Trash")
         self.assertEqual(read_review(first)["clips"]["1"]["decision"], "Trash")
         app.radio[0].set_value("Trash").run()
@@ -317,9 +517,10 @@ class SidebarTest(unittest.TestCase):
         self.assertEqual(review_decision(read_review(second)["clips"]["1"]), "Rejected")
         save_review(first, 26, "Rejected", "last")
         app = self.app()
-        self.click(app, "Rejected", sidebar=True)
+        self.click(app, "Settings", sidebar=True)
         self.assertEqual(read_review(second)["clips"]["1"]["decision"], "Skipped")
-        app.toggle[0].set_value(True).run()
+        self.assertFalse(app.toggle(key="auto_clean_rejected").value)
+        app.toggle(key="auto_clean_rejected").set_value(True).run()
         self.assertFalse(app.exception)
         archived = {
             (project, str(item)) for project in (first, second) for item in range(1, 6)

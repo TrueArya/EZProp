@@ -1,4 +1,4 @@
-<p align="center"><img width="960" src="docs/ezprop-banner.svg" alt="EZProp — local clip studio for Windows"></p>
+<p align="center"><img width="960" src="docs/ezprop-banner.svg" alt="EZProp: turn long videos into clips worth sharing"></p>
 
 # EZProp
 
@@ -22,7 +22,7 @@ If the browser doesn’t open, visit [localhost:5000](http://localhost:5000). Fo
 
 | Area | What you can do |
 | --- | --- |
-| **Discover** | Browse public feeds, search video archives, and find publishers to follow. Existing results stay usable while archives refresh. |
+| **Discover** | Browse public feeds, search video archives, and find publishers to follow. Existing results stay usable while archives refresh. Open **Publishers** for automatically discovered channels ranked by views on their most-viewed matching video. Follow channels to prioritize their new videos and linked article feeds in Home, with room for major news from other sources. |
 | **Generate** | Transcribe locally, set clip lengths and caption styles, and generate draft cuts without a ranking model. |
 | **Review** | Approve, reject, or restore cuts before exporting. Check captions and context before sharing. |
 | **Export** | Save vertical, square, or landscape video, with separate SRT captions when configured. |
@@ -36,9 +36,23 @@ Close EZProp and make sure no clip jobs are running, then run `git pull` from yo
 ## Project layout
 
 - `src/`: application, local server, clip pipeline, and setup helpers
-- `assets/`: interface assets, manual clip editor, and built-in sample
+- `assets/`: the studio’s look and icons, manual clip editor, and built-in sample
 - `requirements/`: Windows dependency lists
 - `docs/`: setup and third-party notices
 - `tests/`: regression tests (run `.\.venv\Scripts\python.exe tests\run_tests.py` after [manual dependency setup](docs/setup.md))
 
 Your footage stays on the PC with the default local providers. Public discovery and first-run downloads use the internet. Hosted transcription or publishing requires separate setup. Read the [privacy and attribution notes](docs/notices.md) before sharing clips.
+
+### Social suggestions in Needs review
+
+Edit the suggested title, caption, and optional hashtags independently. Use **Save edits** to keep a draft, or **Approve** to keep the text with the clip. These fields do not change video subtitles or publish anything. If you post manually, copy the fields you want to use.
+
+While EZProp is open in desktop mode, a background task targets **100 distinct public short-video posts per rolling 12 hours**.
+Discover shows the real count, by platform. It samples YouTube Shorts and uses the public Dailymotion and PeerTube search APIs.
+It analyzes title length, description presence and length, visible hashtags, and available engagement, without downloading any footage.
+It retries below-target windows, but availability or the app being closed can leave the count below target.
+The local cache keeps up to 14 days of public post IDs, dates, hashtags, reach counts, and writing-style summaries, not the original titles, captions, or videos. It does not send your clip text, files, or account data to YouTube. Relevant hashtags are drawn from this sample, ranked using publisher coverage, frequency, recency, public reach, and observed view growth when repeat measurements are available. These are **sample-based suggestions**, not real-time or cross-platform trend rankings. If no relevant tag has enough data, the field stays blank. Set EZPROP_SHORTS_RESEARCH=0 in your .env file and restart to turn off this research. Hosted mode leaves it off.
+
+On the desktop Home page, **Try a sample** opens a credited [Alexander film clip on YouTube](https://www.youtube.com/watch?v=pRSaSwbiMhE) in Add video. It is linked, not bundled. **Try offline sample** keeps the original built-in recording available without an internet connection.
+
+Discover features a rotating selection of Westerns, war films, and heroic epics such as Troy. In **Movie clips**, see the wider mix or search by film, character, or theme. These are film portrayals, not historical sources. Watching opens the original upload; importing is explicit. Check reuse rights before sharing an edit.
