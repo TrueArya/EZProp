@@ -41,11 +41,11 @@ cd EZProp
 
 **Core-only Windows setup:** Setup installs only the essentials, and Basic ranking does not use Ollama or Qwen. Setup does not ship or install NVIDIA speaker-color tools, Kokoro voice packs, or Deno/Node. On a clean PC, use standard captions, Windows narration, and authorized MP4 uploads or supported direct media links. YouTube link imports require a compatible runtime already installed outside EZProp setup. Existing tools and user data are left alone. [See setup and known limits](docs/setup.md).
 
-## Test-branch additions
+## Recently added features
 
 - Optional Buffer sign-in can use a public HTTPS callback. See the [Buffer setup guide](docs/buffer-connect.md). Personal keys remain a separate option.
 - Create video's stock image search includes The Met's CC0 Open Access collection as well as Wikimedia Commons. Imported media retains its source credit.
-- **Shared research: private setup.** Set a separate read-only approved snapshot and a private contribution inbox. Enable contribution and auto-share consent inside EZProp. The branch does not include a live storage URL, keys, or user data.
+- **Shared research: private setup.** Set a separate read-only approved snapshot and a private contribution inbox. Enable contribution and auto-share consent inside EZProp. The repository does not include a live storage URL, credentials, or user data.
 - **About EZProp → Patch Notes** shows the notes packaged with this build. It does not show private planning notes.
 - The optional **Qwen model pack** is separate. The repository does not contain model weights or enable a model automatically. See [Qwen setup](docs/qwen-model-pack.md).
 
@@ -204,7 +204,7 @@ Curators can merge bundles and deliver an approved starter pack to new installat
 Choose **Create video** in the sidebar. Try the example, or paste a short script (one scene per
 line). A topic alone starts an editable outline; it does not generate facts. Reorder or edit up to
 six scenes. Add your own JPG/PNG/MP4 (20 MB per file) or use the built-in title cards. Scene
-videos are muted. The **Audio** tab lets you find reusable music and sounds on Wikimedia Commons, upload MP3/WAV/Ogg (up to 10 MB), or record in your browser. Choose one background audio source and set its volume, timing, and fades. Recordings stay on your PC.
+videos are muted. The **Audio** tab lets you find reusable music and sounds on Wikimedia Commons, upload MP3/WAV/Ogg (up to 10 MB), or record in your browser. Add up to three background audio tracks and set the volume, timing, and fades for each. Recordings stay on your PC.
 **Narration voice** lets you pick an English narrator and hear a short sample.
 Windows narration is included through your PC's built-in voice. A clean setup does not install a neural voice pack, and narration scripts stay on your PC.
 
@@ -229,7 +229,7 @@ captions**, bring one MP3/WAV voice track and one UTF-8 SRT track. Drag their se
 their start times, or enter exact offsets under the upload controls. Imported audio mixes with
 narration; overlapping captions show both texts. Imported tracks play only through the last
 scene (add a scene or extend its duration if needed). Choose Burned in or Separate SRT to output
-captions. Turn on **Auto-generate captions from imported voice** to transcribe the audio locally using the installed speech model. These captions follow the imported voice. You can also bring your own SRT. Set the Music row's placement in **Audio**.
+captions. Turn on **Auto-generate captions from imported voice** to transcribe the audio locally using the installed speech model. These captions follow the imported voice. You can also bring your own SRT. Set the placement of each background track in **Audio**.
 
 **Scene editing:** Set a minimum scene duration to hold the picture longer than narration or
 make a silent scene (blank narration, at least 0.5 seconds). Trim video sources using Clip in and Clip out. Choose Fit inside to keep the

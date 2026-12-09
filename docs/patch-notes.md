@@ -1,4 +1,4 @@
-### Upcoming repository update
+### Changes published on GitHub main
 
 - Silent MP4s can be picked from visible motion. Add your own local Windows voiceover to eligible silent clips without replacing the original.
 - New captions remove invalid timestamps and strongly overlapping duplicate words. Review captions before sharing.
@@ -7,7 +7,7 @@
 - Shared research supports larger approved snapshots and shows its connection status. Contributions remain private and opt-in.
 - Buffer drafts, five output shapes, 480p to 2160p, port selection, signed update checks, and optional 14-day Trash cleanup are included.
 
-This is a repository update, not a beta, tag, or GitHub Release. Public Buffer sign-in needs separate configuration. The private research pilot is live; its count-only Worker upgrade is not deployed.
+These changes are on GitHub main. No beta, tag, or GitHub Release was published for this update. Public Buffer sign-in needs separate configuration. The private research pilot is live; its count-only Worker upgrade is not deployed.
 
 
 ### Research counts
