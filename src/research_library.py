@@ -1,4 +1,4 @@
-"""Private archive and portable, opt-in public research bundles. No network access."""
+"""Private archive and portable, opt-in public research bundles with optional authenticated sync."""
 import argparse
 from collections import Counter
 from contextlib import closing, nullcontext
@@ -16,6 +16,8 @@ import time
 from uuid import uuid4
 
 from filelock import FileLock, Timeout
+
+import research_cloud
 
 PLATFORMS = ("YouTube Shorts", "Dailymotion", "PeerTube")
 # Keep a tighter cap for anything from a contributor; approved snapshots can
@@ -56,6 +58,8 @@ def _configured_snapshot():
 
 
 def contribution_folder():
+    if research_cloud.origin() is not None:
+        return research_cloud.destination()
     value = os.getenv("EZPROP_RESEARCH_CONTRIBUTIONS_DIR", "").strip()
     if not value:
         return None
@@ -74,6 +78,15 @@ def contribution_folder():
     return folder
 
 
+def _send_contribution(destination, rows):
+    if isinstance(destination, str):
+        research_cloud.submit(destination, encode(rows))
+        return destination
+    target = destination / f"ezprop-contribution-{uuid4().hex}.json"
+    write_bundle(target, rows)
+    return target
+
+
 def save_contribution(platforms, *, projects=None, permission=False):
     """Place only explicitly authorized local public observations in an incoming folder."""
     if permission is not True or not enabled(projects):
@@ -85,9 +98,7 @@ def save_contribution(platforms, *, projects=None, permission=False):
     rows = read_bundle(encode([row for row in local_rows() if row[0] in selected]))
     if not rows:
         raise ValueError("No local observations for the selected platforms.")
-    target = folder / f"ezprop-contribution-{uuid4().hex}.json"
-    write_bundle(target, rows)
-    return target
+    return _send_contribution(folder, rows)
 
 
 
@@ -166,8 +177,7 @@ def submit_new_observations(items, now=None, *, projects=None):
                 folder = contribution_folder()
                 if folder is None or str(folder) != dest or not enabled(projects):
                     return 0
-                target = folder / f"ezprop-contribution-{uuid4().hex}.json"
-                write_bundle(target, read_bundle(encode(pending), now=timestamp))
+                _send_contribution(folder, read_bundle(encode(pending), now=timestamp))
                 db.executemany("INSERT INTO sent VALUES (?,?,?,?)", ((dest, *row[:2], day) for row in pending))
                 return len(pending)
     except Timeout as exc:
@@ -361,6 +371,13 @@ def shared_library(now=None):
                 state = "connected"
             except (OSError, ValueError):
                 logging.warning("The configured approved research snapshot is invalid or unavailable")
+    if (base := research_cloud.origin()) is not None:
+        try:
+            groups.append(read_bundle(research_cloud.read(base, MAX_SHARED_BYTES), now, snapshot=True))
+            state = "connected"
+        except (OSError, ValueError):
+            if state != "connected":
+                state = "unavailable"
     if len(groups) == 1:
         return groups[0], state
     return merge_rows(*groups, now=now, snapshot=True), state
