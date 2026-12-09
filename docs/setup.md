@@ -50,9 +50,9 @@ Run **Start EzProp.cmd** to prepare the pinned local speech model. If you choose
 
 </details>
 
-## Not included in the Windows beta
+## Not included in Windows setup
 
-EZProp does not bundle or install NVIDIA speaker colors, Kokoro narration, Ollama/Qwen, or Deno/Node. Tools and settings already on your PC are left alone. Some existing configurations can still use previously installed tools, but they are outside the clean beta setup. See [third-party notices](notices.md) for licensing background.
+EZProp does not bundle or install NVIDIA speaker colors, Kokoro narration, Ollama/Qwen, or Deno/Node. Tools and settings already on your PC are left alone. Some existing configurations can still use previously installed tools, but they are outside the core setup. See [third-party notices](notices.md) for licensing background.
 
 ## Instructions
 
@@ -77,7 +77,7 @@ On first run, **Try a sample** opens a short original two-speaker recording you 
 
 **Discovery and manual editing:** Discover also has a **Video archives** view with publisher, topic, and history filters. **Cut a clip by hand** on the Add video page opens the clip editor in your browser. Drag the handles on the film strip to choose 10 to 30 seconds, add a caption, and create a vertical WebM clip. Use current Chrome or Edge, and download each clip before you close the tab. The processing queue shows current stages, estimated time when enough measurements are available, and elapsed time per stage. Open a saved recording to review clips as each finishes. Under **Saved videos**, turn on **Show deleted videos** to restore a recording moved out of the saved library.
 
-**Finding or importing sources:** Discover shows curated headlines and selected video channels; it does not search all of Rumble or Twitch. Use **With video links**, **Story leads**, or **All**, and **Load more** for additional matches. In local mode, you can pass a candidate link to the importer. Supported imports include direct MP4 URLs and individual finished videos available without sign-in from [yt-dlp-supported sites](https://github.com/yt-dlp/yt-dlp/blob/master/supportedsites.md). A listed site or link does not guarantee that import will succeed. YouTube link imports need an existing compatible JavaScript runtime that this beta does not install. Use an authorized MP4 upload when the link cannot be imported.
+**Finding or importing sources:** Discover shows curated headlines and selected video channels; it does not search all of Rumble or Twitch. Use **With video links**, **Story leads**, or **All**, and **Load more** for additional matches. In local mode, you can pass a candidate link to the importer. Supported imports include direct MP4 URLs and individual finished videos available without sign-in from [yt-dlp-supported sites](https://github.com/yt-dlp/yt-dlp/blob/master/supportedsites.md). A listed site or link does not guarantee that import will succeed. YouTube link imports need an existing compatible JavaScript runtime that EZProp setup does not install. Use an authorized MP4 upload when the link cannot be imported.
 
 See also: [Third-party notices](notices.md).
 
@@ -99,3 +99,11 @@ Enter the Worker URL and reader key from your operator. A contributor key is
 optional; sending stays off unless you opt in. Your findings stay on this
 device. Connected devices see only **Total approved clips**. No media, transcripts,
 or research results belong in GitHub.
+
+
+### Repository-only update
+
+Save your changes before updating an existing Git checkout. Fetch and fast-forward
+main (git pull --ff-only), then run **Start EzProp.cmd**. For a ZIP download,
+fetch the current source from GitHub and preserve your existing data and settings.
+This is not a signed release; the updater will not install it automatically.

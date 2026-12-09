@@ -39,7 +39,7 @@ cd EZProp
 | **Review** | Approve, reject, or restore cuts before exporting. Check captions and context before sharing. |
 | **Export** | Save MP4s in five shapes, with optional separate SRT captions. In **Approved**, use **Export batch** to save selected existing renders, optional SRTs, and a post-copy sheet to a new local folder. |
 
-**Core-only Windows beta:** Setup installs only the essentials, and Basic ranking does not use Ollama or Qwen. The beta does not ship or install NVIDIA speaker-color tools, Kokoro voice packs, or Deno/Node. On a clean PC, use standard captions, Windows narration, and authorized MP4 uploads or supported direct media links. YouTube link imports require a compatible runtime already installed outside this beta. Existing tools and user data are left alone. [See setup and known limits](docs/setup.md).
+**Core-only Windows setup:** Setup installs only the essentials, and Basic ranking does not use Ollama or Qwen. Setup does not ship or install NVIDIA speaker-color tools, Kokoro voice packs, or Deno/Node. On a clean PC, use standard captions, Windows narration, and authorized MP4 uploads or supported direct media links. YouTube link imports require a compatible runtime already installed outside EZProp setup. Existing tools and user data are left alone. [See setup and known limits](docs/setup.md).
 
 ## Test-branch additions
 
@@ -47,7 +47,7 @@ cd EZProp
 - Create video's stock image search includes The Met's CC0 Open Access collection as well as Wikimedia Commons. Imported media retains its source credit.
 - **Shared research: private setup.** Set a separate read-only approved snapshot and a private contribution inbox. Enable contribution and auto-share consent inside EZProp. The branch does not include a live storage URL, keys, or user data.
 - **About EZProp → Patch Notes** shows the notes packaged with this build. It does not show private planning notes.
-- The optional **Qwen model pack** is separate. The test branch does not put model weights in Git or enable a model automatically. See [Qwen setup](docs/qwen-model-pack.md).
+- The optional **Qwen model pack** is separate. The repository does not contain model weights or enable a model automatically. See [Qwen setup](docs/qwen-model-pack.md).
 
 ## Output formats
 
@@ -204,7 +204,7 @@ line). A topic alone starts an editable outline; it does not generate facts. Reo
 six scenes. Add your own JPG/PNG/MP4 (20 MB per file) or use the built-in title cards. Scene
 videos are muted. The **Audio** tab lets you find reusable music and sounds on Wikimedia Commons, upload MP3/WAV/Ogg (up to 10 MB), or record in your browser. Choose one background audio source and set its volume, timing, and fades. Recordings stay on your PC.
 **Narration voice** lets you pick an English narrator and hear a short sample.
-Windows narration is included through your PC's built-in voice. The clean beta does not install a neural voice pack, and narration scripts stay on your PC.
+Windows narration is included through your PC's built-in voice. A clean setup does not install a neural voice pack, and narration scripts stay on your PC.
 
 **Render preview** uses the selected voice and FFmpeg, with narration captions burned in
 or as a separate SRT. Download the previewed MP4; drafts are session-only and never published.
@@ -254,3 +254,11 @@ Enter the Worker URL and reader key from your operator. A contributor key is
 optional; sending stays off unless you opt in. Your findings stay on this
 device. Connected devices see only **Total approved clips**. No media, transcripts,
 or research results belong in GitHub.
+
+
+### Getting repository updates
+
+Update your existing checkout from main or download the source from GitHub.
+Updating main does not create a GitHub Release or trigger the signed updater.
+Keep your existing settings and data. Never copy credentials into a download
+or into Git.

@@ -1,4 +1,4 @@
-### Test branch
+### Upcoming repository update
 
 - Silent MP4s can be picked from visible motion. Add your own local Windows voiceover to eligible silent clips without replacing the original.
 - New captions remove invalid timestamps and strongly overlapping duplicate words. Review captions before sharing.
@@ -7,11 +7,20 @@
 - Shared research supports larger approved snapshots and shows its connection status. Contributions remain private and opt-in.
 - Buffer drafts, five output shapes, 480p to 2160p, port selection, signed update checks, and optional 14-day Trash cleanup are included.
 
-This branch is for testing. Public Buffer sign-in and live cross-device sharing need separate service configuration. Nothing here is a published release.
+This is a repository update, not a beta, tag, or GitHub Release. Public Buffer sign-in needs separate configuration. The private research pilot is live; its count-only Worker upgrade is not deployed.
 
 
 ### Research counts
 
 - Shows short labels and counts for findings on your device.
 - Adds a private Cloudflare connection form; uploads remain opt-in.
-- The approved shared response contains one unique-clip total and no contributor breakdown, media, or private results.
+- The staged Worker returns one unique-clip total and no contributor breakdown, media, or private results.
+
+
+### Verification on Windows
+
+- Functionality: 294 automated app tests passed (134.3 s); 17 Cloudflare Worker checks passed locally. Verified silent import and voiceover output, audio-lane export, local research controls, and drafting without posting.
+- Efficiency: the approved grand-total payload was 18 bytes versus 6,500,022 bytes for 100,000 synthetic rows. The old payload contained individual records; the new one contains only the count. Local processing medians were 266 ms versus 0.006 ms, before network traffic.
+- Repeatable synthetic media checks: a 2.2-second silent clip through voiceover took 0.64 s median; a 3.5-second multi-track export took 0.73 s median (three runs each, including fixture creation and checks). These are not long-video or speech-recognition benchmarks.
+- Running port 5000 returned the initial HTML in 16 ms median across 10 loopback requests. This is server response time, not browser rendering.
+- Not part of this validation: live deployment of the count-only Worker, public Buffer OAuth or posting, a clean-machine prerequisite download, and Qwen inference.

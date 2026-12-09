@@ -21,7 +21,7 @@ manifests. Include src/app.py, src/server.py and README.md. A build that needs
 a different dependency lock uses manual setup instead of changing packages
 under a working installation.
 
-The core-only beta also changes setup and removes the optional toolkit launcher.
+The core-only setup changes setup and removes the optional toolkit launcher.
 Use the new source ZIP or update the Git checkout to get those bootstrap changes.
 An app-only signed update will not replace an older launcher or remove installed tools.
 
@@ -32,3 +32,8 @@ them and their contents are unchanged. Untracked files and local edits are
 not deleted. Projects, settings, backups, research, Windows packages,
 Python installations, and shared toolkits are never uninstalled. If the new
 build cannot start, EZProp restores and starts the prior build when safe.
+
+
+An update to GitHub main alone does not trigger auto-update. Only the
+separately signed release assets above are checked. For this repository-only
+update, use the manual instructions in [Setup](setup.md).

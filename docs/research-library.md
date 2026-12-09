@@ -59,19 +59,18 @@ One curator writes the snapshot. Preview first; this makes no changes or uploads
 
     .\.venv\Scripts\python.exe src/research_library.py --reviewed-inbox C:\EZPropTest\reviewed --output C:\EZPropTest\shared-research.json
 
-The preview shows counts, size, hint eligibility, and a review ID. For the branch
-test, use synthetic contributions and a disposable folder. To apply a reviewed
+The preview shows counts, size, hint eligibility, and a review ID. For a private smoke test, use synthetic contributions and a disposable folder. To apply a reviewed
 snapshot, rerun the same command with --apply-review and the exact review ID.
 Changes to the inbox, current snapshot, or day require a new preview. If an input
 is invalid, no replacement is written. The last good snapshot remains readable
 while an update is being prepared.
 
-After verifying the disposable test, an authorized curator may point output at
-the private OneDrive snapshot. Readers point EZPROP_RESEARCH_LIBRARY_FILE at that
-local synced file, leave the default read setting on, then check the Shared library
-count in Discover. Keep an authorized backup before live replacement. This lock
-is local; don't run two curators from different PCs. Don't package a private
-snapshot in the beta or grant access as part of a test.
+After verifying the disposable test, keep the detailed snapshot in the
+curator's private workspace. For the Cloudflare pilot, publish only the
+approved grand total, not the per-clip snapshot. The legacy local file option
+is for explicitly trusted offline reference bundles. Keep a backup before
+replacement; don't run two curators against the same inbox or package private
+research with the repository.
 
 Shared data stays separate from live platform counts and local review history.
 Only recent data with at least 25 different clips each on two supported platforms
@@ -82,7 +81,7 @@ hint, not a prediction of views.
 
 Keep three separate locations: private incoming submissions, a private curator
 ledger outside the synced reader directory, and an approved-only directory.
-Grant named beta readers **view only** on the approved directory. Never share
+Grant named pilot readers **view only** on the approved directory. Never share
 the parent, incoming directory, or ledger with readers. Restrict submissions
 to authenticated, approved contributors. Manual curator review stays available.
 

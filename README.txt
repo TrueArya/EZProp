@@ -37,7 +37,7 @@ README.md       Features, basic use, and optional Buffer drafts
 docs/setup.md   Setup, troubleshooting, and manual download links
 docs/notices.md Third-party licenses and media reuse guidance
 
-A local MP4 is the easiest way to start. This beta does not install the
+A local MP4 is the easiest way to start. EZProp setup does not install the
 optional JavaScript tools needed by some YouTube links, or the optional
 tools for neural narration, advanced ranking, or speaker colors.
 
@@ -49,3 +49,9 @@ Enter the Worker URL and reader key from your operator. A contributor key is
 optional; sending stays off unless you opt in. Your findings stay on this
 device. Connected devices see only Total approved clips. No media, transcripts,
 or research results belong in GitHub.
+
+
+Updating from GitHub main
+
+This is a source-code update. There is no new beta, tag, release, or signed
+updater download. Keep your existing settings and data.

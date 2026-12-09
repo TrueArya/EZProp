@@ -174,7 +174,7 @@ class SidebarTest(unittest.TestCase):
         self.click(app, "About EZProp", sidebar=True)
         app.radio(key="about-tab").set_value("Patch Notes").run()
         self.assertFalse(app.exception)
-        self.assertTrue(any("This branch is for testing" in item.value for item in app.markdown))
+        self.assertTrue(any("This is a repository update" in item.value for item in app.markdown))
 
     @unittest.skipUnless(os.name == "nt", "Windows voice tool")
     def test_silent_voiceover_is_a_separate_opt_in_download(self):
@@ -239,7 +239,7 @@ class SidebarTest(unittest.TestCase):
         app.radio(key="discover-browse").set_value("Research library").run()
         self.assertTrue(app.button(key="research-bundle-import").disabled)
         self.assertTrue(any("Contributions are off" in item.value for item in app.caption))
-        self.assertEqual(next(metric.value for metric in app.metric if metric.label=="Clips in shared research"),"1")
+        self.assertEqual(next(metric.value for metric in app.metric if metric.label=="Total approved clips"),"1")
         self.assertTrue(any("full shared folder" in item.value for item in app.caption))
         self.assertFalse(archive_path().exists())
         self.click(app, "Settings", sidebar=True)
