@@ -8,3 +8,10 @@
 - Buffer drafts, five output shapes, 480p to 2160p, port selection, signed update checks, and optional 14-day Trash cleanup are included.
 
 This branch is for testing. Public Buffer sign-in and live cross-device sharing need separate service configuration. Nothing here is a published release.
+
+
+### Research counts
+
+- Shows short labels and counts for findings on your device.
+- Adds a private Cloudflare connection form; uploads remain opt-in.
+- The approved shared response contains one unique-clip total and no contributor breakdown, media, or private results.

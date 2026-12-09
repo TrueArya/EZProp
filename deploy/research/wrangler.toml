@@ -1,0 +1,11 @@
+name = "ezprop-private-research"
+main = "worker.mjs"
+compatibility_date = "2026-12-08"
+workers_dev = true
+preview_urls = false
+[[r2_buckets]]
+binding = "APPROVED"
+bucket_name = "ezprop-research-approved"
+[[r2_buckets]]
+binding = "INBOX"
+bucket_name = "ezprop-research-inbox"

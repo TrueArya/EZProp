@@ -10,6 +10,8 @@ import time
 
 from filelock import FileLock, Timeout
 
+import research_counts
+
 from research_library import (MAX_SHARED_ROWS, PLATFORMS, _finish_rows, _merge_into,
                               _review_input, encode, today, write_bundle)
 
@@ -85,10 +87,27 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for option in ("inbox", "output", "ledger"):
         parser.add_argument("--" + option, type=Path, required=True)
+    parser.add_argument("--metadata-output", type=Path, help="Export only the approved grand total.")
     parser.add_argument("--allow-platform", action="append", required=True, choices=PLATFORMS)
     args = parser.parse_args()
     try:
-        print(json.dumps(tick(args.inbox, args.output, args.ledger, args.allow_platform)))
+        if args.metadata_output is not None:
+            target = args.metadata_output.resolve()
+            protected = [args.output.resolve(), args.ledger.resolve(), args.inbox.resolve()]
+            if target.suffix.lower() != ".json" or target in protected or target.is_relative_to(protected[2]):
+                raise ValueError("Use a separate metadata JSON output outside the inbox.")
+        result = tick(args.inbox, args.output, args.ledger, args.allow_platform)
+        if args.metadata_output is not None:
+            from tempfile import NamedTemporaryFile
+            import os
+            with NamedTemporaryFile(dir=target.parent, delete=False) as stream:
+                temp = Path(stream.name)
+                stream.write(research_counts.encode(result["shared_clips"]))
+            try:
+                os.replace(temp,target)
+            finally:
+                temp.unlink(missing_ok=True)
+        print(json.dumps(result))
     except (OSError, ValueError, sqlite3.Error, Timeout) as error:
         parser.exit(1, f"{error}\n")
 

@@ -18,6 +18,7 @@ from uuid import uuid4
 from filelock import FileLock, Timeout
 
 import research_cloud
+import research_counts
 
 PLATFORMS = ("YouTube Shorts", "Dailymotion", "PeerTube")
 # Keep a tighter cap for anything from a contributor; approved snapshots can
@@ -352,7 +353,7 @@ def _read_snapshot_revision(path, day, revision):
     return _review_input(path, day * 86400, snapshot=True)[0]
 
 
-def shared_library(now=None):
+def shared_library(now=None, *, include_cloud=True):
     """Return bounded reader data and a non-sensitive configured snapshot status."""
     groups = []
     for source in (ASSET, pack_path()):
@@ -371,9 +372,9 @@ def shared_library(now=None):
                 state = "connected"
             except (OSError, ValueError):
                 logging.warning("The configured approved research snapshot is invalid or unavailable")
-    if (base := research_cloud.origin()) is not None:
+    if include_cloud and research_cloud.origin() is not None:
         try:
-            groups.append(read_bundle(research_cloud.read(base, MAX_SHARED_BYTES), now, snapshot=True))
+            approved_cloud_total()
             state = "connected"
         except (OSError, ValueError):
             if state != "connected":
@@ -383,8 +384,16 @@ def shared_library(now=None):
     return merge_rows(*groups, now=now, snapshot=True), state
 
 
+def approved_cloud_total():
+    base = research_cloud.origin()
+    if base is None:
+        return None
+    return research_counts.decode_cloud(research_cloud.read(base, research_counts.MAX_METADATA_BYTES))
+
+
 def shared_rows(now=None):
-    return shared_library(now)[0]
+    # A grand total has no editing insight and must not influence clip ranking.
+    return shared_library(now, include_cloud=False)[0]
 
 
 def starter_hint(rows, now=None):

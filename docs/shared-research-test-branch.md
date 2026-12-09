@@ -28,3 +28,23 @@ Current pilot: role isolation and one synthetic submission verified live. No rea
 research uploaded. Confirm source redistribution permissions and schedule a
 single owner curator before enabling timed publication. Do not commit .env,
 encrypted role files, production research, or admin tools with credentials.
+
+
+## Count-only Cloudflare upgrade
+
+1. Deploy the compatible Worker in deploy/research/ to the existing private
+   pilot. Keep both R2 buckets private and the three existing role secrets in
+   Cloudflare; do not copy credentials into Git or a build.
+2. Run the owner-only curator with --metadata-output pointing to a separate
+   JSON file. Only the count document (e.g. {"v":2,"n":27}) belongs in the
+   approved bucket; curator rows and the inbox never go there.
+3. In EZProp on Windows, open Discover > Research Library > Connect private
+   research to Cloudflare. Enter the Worker URL, a reader key, and optionally a
+   contributor key. Verify and connect. Windows protects locally stored keys.
+4. Test an opted-out account, a permitted reader, an opted-in contributor, and a
+   curator separately. GitHub receives code and docs only. Do not publish totals
+   or real observations to GitHub.
+
+The owner can publish the metadata-only JSON using
+deploy/research/sync_research.py --app . --origin <worker-url> publish <metadata.json>.
+Enter only the curator key in the masked prompt; do not paste it in chat or commit it.

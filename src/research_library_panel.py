@@ -7,6 +7,8 @@ from pathlib import Path
 
 import streamlit as st
 
+from research_counts import approved_count, label_counts, study_counts
+
 from clip_research import report, research_slot
 from social_suggestions import active, local_cache
 from picker_learning import read_json_local
@@ -14,12 +16,14 @@ from picker_learning import read_json_local
 from research_library import (MAX_SHARED_BYTES, PLATFORMS, contribution_folder, encode, enabled,
                               load_bundle, local_rows, merge_rows, pack_path, read_bundle,
                               read_shared_enabled, save_contribution, shared_library, starter_hint,
-                              summary, write_bundle)
+                              approved_cloud_total, summary, write_bundle)
 
 
 def library_panel(projects, open_settings):
     st.subheader("Research library", anchor=False)
     _research_progress()
+    local_editing_findings()
+    cloud_connection_panel()
     reading, contributing = read_shared_enabled(projects), enabled(projects)
     if not reading or not contributing:
         st.button("Open general settings", key="research-library-settings", on_click=open_settings)
@@ -43,7 +47,16 @@ def library_panel(projects, open_settings):
     a.metric("Public clips observed here", len(local))
     with center:
         share_open = share_controls(projects, contributing)
-    b.metric("Clips in shared research", len(shared))
+    total = None
+    if reading and connection == "connected":
+        try:
+            total = approved_cloud_total()
+        except (OSError, ValueError):
+            pass
+    b.metric("Total approved clips", total if total is not None else approved_count(shared))
+    st.caption("Shared metadata shows only the grand total; it does not include anyone’s results.")
+    if local:
+        st.table([{"Your findings": label, "Count": n} for label, n in label_counts(local)])
     if share_open:
         contribution_panel(projects)
     if hint := starter_hint(shared)[0]:
@@ -66,6 +79,32 @@ def library_panel(projects, open_settings):
     if not contributing:
         st.caption("Contributions are off. Reading shared research does not share anything from this PC.")
 
+
+def cloud_connection_panel():
+    from workspace import local_mode
+    import research_cloud as cloud
+    if os.name != "nt" or not local_mode():
+        return
+    with st.expander("Connect private research to Cloudflare"):
+        st.caption("Ask the operator for the Worker address and a reader key. A separate contributor key is optional. "
+                   "Keys are encrypted on this PC. Connecting only reads the approved grand total; sending stays opt-in.")
+        st.caption(f"Configured address: {cloud.origin() or 'Not connected'}")
+        with st.form("private-research-connection", clear_on_submit=True):
+            url = st.text_input("Cloudflare Worker URL", placeholder="https://research.account.workers.dev")
+            reader = st.text_input("Reader key", type="password")
+            contributor = st.text_input("Contributor key (optional)", type="password")
+            if st.form_submit_button("Verify and connect"):
+                try:
+                    cloud.connect(url, reader, contributor)
+                    st.success("Connected to the approved research total.")
+                except (OSError, ValueError) as error:
+                    st.error(str(error))
+        if cloud.origin() and st.button("Disconnect private research", key="disconnect-private-research"):
+            try:
+                cloud.disconnect()
+                st.rerun()
+            except OSError:
+                st.error("Could not save the disconnected setting.")
 
 @st.fragment(run_every="60s")
 def _research_progress():
@@ -106,15 +145,20 @@ def _research_progress():
     if progress["platforms"]:
         st.table([{"Platform": name, "Clips sampled": count}
                   for name, count in sorted(progress["platforms"].items())])
-    from clip_study import batch_summary, history
+
+
+def local_editing_findings():
+    from clip_study import history
 
     try:
         rows = history()
     except (OSError, ValueError, sqlite3.Error):
         rows = []
     st.caption(f"Clips studied from video and audio on this PC: {len(rows)} (recent local history).")
-    for note in batch_summary(rows)[:2]:
-        st.caption(note)
+    patterns = study_counts(rows)
+    if patterns:
+        st.table([{"Your editing findings": label, "Count": n} for label, n in patterns])
+        st.caption("Observed editing choices, not proof of what held viewers.")
 
 
 BENCHMARK_SOURCES = (

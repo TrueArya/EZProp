@@ -102,3 +102,18 @@ first UTC midnight after it ends is the approval cutoff, so the wait is usually
 observations from allowed platforms are merged. Readers only receive the
 approved snapshot. The command does not set sharing permissions, install a
 schedule, run on reader PCs, or grant public access.
+
+
+## Compact shared metadata
+
+The screen shows device-only findings such as early cuts and opening questions as
+short labels plus counts. Rescans of an identical file do not increment the
+editing counts. The private shared service returns just a deduplicated grand
+total, not a portable list of clip fingerprints and not anyone's personal
+results. You can still use a trusted local reference bundle for ranking hints.
+
+With explicit opt-in, a pending public-metadata submission may include bounded
+clip fingerprints for deduplication by the curator; no audio, video, transcript,
+or personal findings are included. The owner keeps the detailed curator data
+private and publishes only the versioned aggregate count. This format does not
+share local reports across devices; each device sees its own findings.

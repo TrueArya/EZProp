@@ -90,3 +90,12 @@ and numeric broadcaster IDs. Never share your .env file or use a browser login c
 For Instagram Reels, Facebook Reels and Rumble, open **Discover > Research coverage and observations**
 to import aggregate counts you have permission to use. This is a manual CSV import, not an automatic
 crawl or an account connection. Leave counts blank when the platform does not provide them.
+
+
+### Private research (optional)
+
+Go to **Discover > Research Library > Connect private research to Cloudflare**.
+Enter the Worker URL and reader key from your operator. A contributor key is
+optional; sending stays off unless you opt in. Your findings stay on this
+device. Connected devices see only **Total approved clips**. No media, transcripts,
+or research results belong in GitHub.

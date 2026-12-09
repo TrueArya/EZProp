@@ -245,3 +245,12 @@ Ligonier Ministries, American Battlefield Trust, Historic Royal Palaces, CBN New
 One America News Network, Movieclips, Focus Features, AP, Reuters, Open Yale Courses, and the
 UN Audiovisual Library of International Law, without the one-click
 video import button. This is a discovery UI rule, not a determination of a license.
+
+
+### Private research (optional)
+
+Go to **Discover > Research Library > Connect private research to Cloudflare**.
+Enter the Worker URL and reader key from your operator. A contributor key is
+optional; sending stays off unless you opt in. Your findings stay on this
+device. Connected devices see only **Total approved clips**. No media, transcripts,
+or research results belong in GitHub.

@@ -1,5 +1,7 @@
 """Optional HTTPS transport for shared public research; local storage remains the fallback."""
 import ctypes as c
+import json
+from tempfile import NamedTemporaryFile
 from functools import lru_cache
 import os
 from pathlib import Path
@@ -14,17 +16,71 @@ KEY_RE = re.compile(r"[a-f0-9]{64}\Z")
 class _Blob(c.Structure):
     _fields_ = [("size", c.c_ulong), ("data", c.POINTER(c.c_ubyte))]
 
-def _unprotect(data):
+def _windows_crypt(data, encrypt=False):
     buf = (c.c_ubyte * len(data)).from_buffer_copy(data)
     src, dst = _Blob(len(buf), buf), _Blob()
-    if not c.WinDLL("crypt32").CryptUnprotectData(c.byref(src), None, None, None, None, 1, c.byref(dst)):
+    lib = c.WinDLL("crypt32", use_last_error=True)
+    call = lib.CryptProtectData if encrypt else lib.CryptUnprotectData
+    if not call(c.byref(src), None, None, None, None, 1, c.byref(dst)):
         raise OSError("Could not open this Windows user's research key.")
     try:
-        return c.string_at(dst.data, dst.size).decode("ascii")
+        return c.string_at(dst.data, dst.size)
     finally:
         c.windll.kernel32.LocalFree(c.cast(dst.data, c.c_void_p))
 
+def _config():
+    from workspace import storage
+    return storage() / "research-connection.dpapi"
+
+def _stored():
+    if os.name != "nt":
+        return None
+    try:
+        p = _config()
+        if not p.is_file():
+            return None
+        if p.is_symlink() or p.stat().st_size > 4096:
+            return {}
+        value = json.loads(_windows_crypt(p.read_bytes()))
+        if not isinstance(value,dict) or set(value) != {"url","reader","contributor"}:
+            return {}
+        return value
+    except (OSError,ValueError):
+        return {}
+
+def _save(value):
+    p = _config()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    data = _windows_crypt(json.dumps(value).encode("ascii"), True)
+    with NamedTemporaryFile(dir=p.parent, delete=False) as f:
+        temp = Path(f.name)
+        f.write(data)
+    try:
+        os.replace(temp,p)
+    finally:
+        temp.unlink(missing_ok=True)
+    _fetch.cache_clear()
+
+def connect(url, reader, contributor=""):
+    from research_counts import MAX_METADATA_BYTES, decode_cloud
+    url, reader, contributor = url.strip().rstrip("/"), reader.strip(), contributor.strip()
+    if os.name != "nt":
+        raise ValueError("The connection form requires Windows. Use protected environment settings instead.")
+    if not ORIGIN_RE.fullmatch(url) or not KEY_RE.fullmatch(reader):
+        raise ValueError("Enter a valid Cloudflare Worker URL and reader key.")
+    if contributor and (not KEY_RE.fullmatch(contributor) or contributor == reader):
+        raise ValueError("Use a separate contributor key.")
+    decode_cloud(_call(url, "READER", "/v1/approved", max_size=MAX_METADATA_BYTES, key=reader))
+    _save({"url":url,"reader":reader,"contributor":contributor})
+
+def disconnect():
+    _save({"url":"","reader":"","contributor":""})
+
 def origin():
+    config = _stored()
+    if config is not None:
+        value = config.get("url","")
+        return value if isinstance(value,str) and ORIGIN_RE.fullmatch(value) else None
     value = os.getenv("EZPROP_RESEARCH_ORIGIN", "").strip().rstrip("/")
     return value if ORIGIN_RE.fullmatch(value) else None
 
@@ -32,6 +88,10 @@ def role_key(role):
     # An enrolled app only receives reader or contributor keys, never the curator key.
     if role not in ("READER", "CONTRIBUTOR"):
         return None
+    config = _stored()
+    if config is not None:
+        value = config.get(role.lower(),"")
+        return value if isinstance(value,str) and KEY_RE.fullmatch(value) else None
     value = os.getenv(f"EZPROP_RESEARCH_{role}_KEY", "").strip()
     filename = os.getenv(f"EZPROP_RESEARCH_{role}_KEY_FILE", "").strip()
     if not value and filename and os.name == "nt":
@@ -41,7 +101,7 @@ def role_key(role):
                 with path.open("rb") as stream:
                     data = stream.read(4097)
                 if 0 < len(data) <= 4096:
-                    value = _unprotect(data)
+                    value = _windows_crypt(data).decode("ascii")
         except (ValueError, OSError):
             return None
     return value if KEY_RE.fullmatch(value) else None
@@ -50,10 +110,10 @@ class _NoRedirect(request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
 
-def _call(base, role, path, *, payload=None, max_size=0):
+def _call(base, role, path, *, payload=None, max_size=0, key=None):
     if not ORIGIN_RE.fullmatch(base):
         raise ValueError("Private research is not configured.")
-    key = role_key(role)
+    key = key or role_key(role)
     if key is None:
         raise ValueError("This device has no permission for private research.")
     headers = {"Authorization": "Bearer " + key, "User-Agent": "EZProp-Research/1.0"}
