@@ -57,7 +57,7 @@ from social_suggestions import active as shorts_research_active, local_cache, sh
 from workspace import COOKIE, LOCAL_OWNER, local_mode, project_root, session_owner, sign_out
 from youtube import link_thumbnail, search_youtube, video_id, youtube_url
 
-SAMPLE_VIDEO = Path(__file__).resolve().parents[1] / "assets/sample.mp4"
+SAMPLE_VIDEO = Path(__file__).resolve().parents[1] / "assets/samples/sample.mp4"
 ONLINE_SAMPLE_URL = "https://www.youtube.com/watch?v=pRSaSwbiMhE"
 APP_NAME = "EZProp"
 PAGES = {

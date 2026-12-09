@@ -1,4 +1,4 @@
-<p align="center"><img width="960" src="docs/ezprop-banner.svg" alt="EZProp: turn long videos into clips worth sharing"></p>
+<p align="center"><img width="960" src="docs/images/ezprop-banner.svg" alt="EZProp: turn long videos into clips worth sharing"></p>
 
 # EZProp
 

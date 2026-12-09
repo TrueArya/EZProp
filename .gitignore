@@ -15,8 +15,7 @@ __pycache__/
 *.exe
 *.bak
 *.mp4
-!/assets/sample.mp4
+!/assets/samples/sample.mp4
 *.webm
 *.wav
 *.srt
-!/assets/clip_editor/assets/sample.mp4

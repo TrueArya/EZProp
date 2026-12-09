@@ -765,7 +765,7 @@ class SidebarTest(unittest.TestCase):
             self.click(app, "Use this video")
             self.assertEqual(app.text_input(key="add_source_url").value, video.recording)
 
-    @unittest.skipUnless((APP.parents[1] / "assets/sample.mp4").is_file(), "sample media is unavailable")
+    @unittest.skipUnless((APP.parents[1] / "assets/samples/sample.mp4").is_file(), "sample media is unavailable")
     def test_movie_discovery_restricted_starter_remains_visible_without_import(self):
         app = self.app()
         self.click(app, "Discover", sidebar=True)

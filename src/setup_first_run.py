@@ -69,7 +69,7 @@ def sample(model):
     with tempfile.TemporaryDirectory(prefix="ezprop-sample-") as temp:
         project = Path(temp)
         source = project / "source.mp4"
-        shutil.copyfile((Path(__file__).resolve().parents[1] / "assets/sample.mp4"), source)
+        shutil.copyfile((Path(__file__).resolve().parents[1] / "assets/samples/sample.mp4"), source)
         duration = float(pipeline.probe(source)["format"]["duration"])
         words = pipeline.transcribe(project, duration, lambda _message: None)
         if len(words) < 10:

@@ -196,7 +196,10 @@ def media(request: Request):
 def clip_editor(request):
     if not local_mode():
         return Response(status_code=404)
-    return static_file(ASSETS / "clip_editor", request.path_params["asset"] or "index.html")
+    asset = request.path_params["asset"] or "index.html"
+    if asset == "assets/sample.mp4":
+        return static_file(ASSETS / "samples", "sample.mp4")
+    return static_file(ASSETS / "clip_editor", asset)
 
 
 @asynccontextmanager
