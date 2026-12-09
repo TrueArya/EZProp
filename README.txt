@@ -44,7 +44,7 @@ tools for neural narration, advanced ranking, or speaker colors.
 
 Private research (optional)
 
-Go to Discover > Research Library > Connect private research to Cloudflare.
+Go to Settings > Connect Cloudflare (also in Discover > Research Library).
 Enter the Worker URL and reader key from your operator. A contributor key is
 optional; sending stays off unless you opt in. Your findings stay on this
 device. Connected devices see only Total approved clips. No media, transcripts,
@@ -55,3 +55,6 @@ Updating from GitHub main
 
 This is a source-code update. There is no new beta, tag, release, or signed
 updater download. Keep your existing settings and data.
+
+
+On a device already set up by the research operator, **Connect Cloudflare** checks the connection in one click without asking for a key. Choose **Manual setup** on a new device. Neither action enables uploads.

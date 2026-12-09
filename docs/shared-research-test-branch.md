@@ -58,3 +58,6 @@ Only code and documentation are candidates for GitHub main. Do not create a
 remote branch, release, or tag for this update. Cloudflare stays private and
 separate: the existing pilot supports the empty approved library, while the
 count-only Worker must be deployed by the operator before publishing new totals.
+
+
+On a device already set up by the research operator, **Connect Cloudflare** checks the connection in one click without asking for a key. Choose **Manual setup** on a new device. Neither action enables uploads.

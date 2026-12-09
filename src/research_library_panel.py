@@ -80,31 +80,53 @@ def library_panel(projects, open_settings):
         st.caption("Contributions are off. Reading shared research does not share anything from this PC.")
 
 
-def cloud_connection_panel():
+def cloud_connection_panel(location="discover"):
     from workspace import local_mode
     import research_cloud as cloud
     if os.name != "nt" or not local_mode():
         return
-    with st.expander("Connect private research to Cloudflare"):
-        st.caption("Ask the operator for the Worker address and a reader key. A separate contributor key is optional. "
-                   "Keys are encrypted on this PC. Connecting only reads the approved grand total; sending stays opt-in.")
-        st.caption(f"Configured address: {cloud.origin() or 'Not connected'}")
-        with st.form("private-research-connection", clear_on_submit=True):
-            url = st.text_input("Cloudflare Worker URL", placeholder="https://research.account.workers.dev")
-            reader = st.text_input("Reader key", type="password")
-            contributor = st.text_input("Contributor key (optional)", type="password")
-            if st.form_submit_button("Verify and connect"):
-                try:
-                    cloud.connect(url, reader, contributor)
-                    st.success("Connected to the approved research total.")
-                except (OSError, ValueError) as error:
-                    st.error(str(error))
-        if cloud.origin() and st.button("Disconnect private research", key="disconnect-private-research"):
+    opened = f"cloudflare-open-{location}"
+    automatic = cloud.operator_setup_available()
+    if st.button("Connect Cloudflare", key=f"cloudflare-connect-{location}", icon=":material/cloud:",
+                 help="Verify your private research connection. Sharing stays opt-in."):
+        if automatic:
             try:
-                cloud.disconnect()
-                st.rerun()
-            except OSError:
-                st.error("Could not save the disconnected setting.")
+                cloud.connect_using_operator_setup()
+                st.success("Connected to the approved research total. Sharing stays opt-in.")
+            except (OSError, ValueError):
+                st.error("The saved setup could not connect. Check your internet or open manual setup.")
+        else:
+            st.session_state[opened] = True
+    if automatic:
+        st.caption("This device is set up. No key to paste.")
+    if st.button("Hide manual setup" if st.session_state.get(opened) else "Manual setup",
+                 key=f"cloudflare-manual-{location}"):
+        st.session_state[opened] = not st.session_state.get(opened, False)
+        st.rerun()
+    if not st.session_state.get(opened):
+        return
+    st.caption("Ask the research operator for the Worker URL and a reader key. The contributor key is optional. "
+               "Keys are encrypted on this PC. Connecting does not turn on sharing.")
+    current_url = cloud.origin()
+    st.caption(f"Configured address: {current_url or 'Not connected'}")
+    with st.form(f"private-research-connection-{location}", clear_on_submit=True):
+        url = st.text_input("Cloudflare Worker URL", value=current_url or "",
+                            placeholder="https://research.account.workers.dev", max_chars=253)
+        reader = st.text_input("Reader key", type="password", max_chars=64)
+        contributor = st.text_input("Contributor key (optional)", type="password", max_chars=64)
+        if st.form_submit_button("Verify and connect"):
+            try:
+                cloud.connect(url, reader, contributor)
+                st.success("Connected to the approved research total.")
+            except (OSError, ValueError) as error:
+                st.error(str(error))
+    if cloud.origin() and st.button("Disconnect private research", key=f"disconnect-private-research-{location}"):
+        try:
+            cloud.disconnect()
+            st.rerun()
+        except OSError:
+            st.error("Could not save the disconnected setting.")
+
 
 @st.fragment(run_every="60s")
 def _research_progress():

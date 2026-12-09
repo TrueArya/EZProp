@@ -13,7 +13,7 @@ This is a repository update, not a beta, tag, or GitHub Release. Public Buffer s
 ### Research counts
 
 - Shows short labels and counts for findings on your device.
-- Adds a private Cloudflare connection form; uploads remain opt-in.
+- Adds a visible **Connect Cloudflare** button in Settings and Discover > Research Library. Uploads remain opt-in.
 - The staged Worker returns one unique-clip total and no contributor breakdown, media, or private results.
 
 
@@ -24,3 +24,6 @@ This is a repository update, not a beta, tag, or GitHub Release. Public Buffer s
 - Repeatable synthetic media checks: a 2.2-second silent clip through voiceover took 0.64 s median; a 3.5-second multi-track export took 0.73 s median (three runs each, including fixture creation and checks). These are not long-video or speech-recognition benchmarks.
 - Running port 5000 returned the initial HTML in 16 ms median across 10 loopback requests. This is server response time, not browser rendering.
 - Not part of this validation: live deployment of the count-only Worker, public Buffer OAuth or posting, a clean-machine prerequisite download, and Qwen inference.
+
+
+- Follow-up: **Connect Cloudflare** now connects in one click on an enrolled device; manual setup is still available. Thirteen focused app tests and a live read-only connection check passed. No research was uploaded.

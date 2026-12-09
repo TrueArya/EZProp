@@ -94,7 +94,7 @@ crawl or an account connection. Leave counts blank when the platform does not pr
 
 ### Private research (optional)
 
-Go to **Discover > Research Library > Connect private research to Cloudflare**.
+Go to **Settings > Connect Cloudflare**. The same button is in **Discover > Research Library**.
 Enter the Worker URL and reader key from your operator. A contributor key is
 optional; sending stays off unless you opt in. Your findings stay on this
 device. Connected devices see only **Total approved clips**. No media, transcripts,
@@ -107,3 +107,6 @@ Save your changes before updating an existing Git checkout. Fetch and fast-forwa
 main (git pull --ff-only), then run **Start EzProp.cmd**. For a ZIP download,
 fetch the current source from GitHub and preserve your existing data and settings.
 This is not a signed release; the updater will not install it automatically.
+
+
+On a device already set up by the research operator, **Connect Cloudflare** checks the connection in one click without asking for a key. Choose **Manual setup** on a new device. Neither action enables uploads.

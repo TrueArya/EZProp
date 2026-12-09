@@ -2038,6 +2038,8 @@ def settings_panel(projects, defaults):
     page_head("Settings").caption("Changes save automatically", width="content")
     if local_mode():
         buffer_settings()
+        from research_library_panel import cloud_connection_panel
+        cloud_connection_panel("settings")
 
     if local_mode():
         def save_research_library():

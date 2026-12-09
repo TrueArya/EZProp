@@ -249,7 +249,7 @@ video import button. This is a discovery UI rule, not a determination of a licen
 
 ### Private research (optional)
 
-Go to **Discover > Research Library > Connect private research to Cloudflare**.
+Go to **Settings > Connect Cloudflare**. The same button is in **Discover > Research Library**.
 Enter the Worker URL and reader key from your operator. A contributor key is
 optional; sending stays off unless you opt in. Your findings stay on this
 device. Connected devices see only **Total approved clips**. No media, transcripts,
@@ -262,3 +262,6 @@ Update your existing checkout from main or download the source from GitHub.
 Updating main does not create a GitHub Release or trigger the signed updater.
 Keep your existing settings and data. Never copy credentials into a download
 or into Git.
+
+
+On a device already set up by the research operator, **Connect Cloudflare** checks the connection in one click without asking for a key. Choose **Manual setup** on a new device. Neither action enables uploads.

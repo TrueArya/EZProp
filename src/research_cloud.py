@@ -81,8 +81,20 @@ def origin():
     if config is not None:
         value = config.get("url","")
         return value if isinstance(value,str) and ORIGIN_RE.fullmatch(value) else None
+    return _configured_origin()
+
+def _configured_origin():
     value = os.getenv("EZPROP_RESEARCH_ORIGIN", "").strip().rstrip("/")
     return value if ORIGIN_RE.fullmatch(value) else None
+
+def operator_setup_available():
+    return bool(_configured_origin() and _configured_role_key("READER"))
+
+def connect_using_operator_setup():
+    base, key = _configured_origin(), _configured_role_key("READER")
+    if not base or not key:
+        raise ValueError("This device has no connection set up by the operator.")
+    connect(base, key, _configured_role_key("CONTRIBUTOR") or "")
 
 def role_key(role):
     # An enrolled app only receives reader or contributor keys, never the curator key.
@@ -92,6 +104,9 @@ def role_key(role):
     if config is not None:
         value = config.get(role.lower(),"")
         return value if isinstance(value,str) and KEY_RE.fullmatch(value) else None
+    return _configured_role_key(role)
+
+def _configured_role_key(role):
     value = os.getenv(f"EZPROP_RESEARCH_{role}_KEY", "").strip()
     filename = os.getenv(f"EZPROP_RESEARCH_{role}_KEY_FILE", "").strip()
     if not value and filename and os.name == "nt":
