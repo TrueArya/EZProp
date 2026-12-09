@@ -265,3 +265,6 @@ or into Git.
 
 
 On a device already set up by the research operator, **Connect Cloudflare** checks the connection in one click without asking for a key. Choose **Manual setup** on a new device. Neither action enables uploads.
+
+
+[Quick Start (plain text)](Quick%20Start.txt) | [Patch notes](docs/patch-notes.md) | [Patch notes (plain text)](docs/patch-notes.txt)
