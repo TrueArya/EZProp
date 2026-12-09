@@ -179,11 +179,13 @@ whether people liked the clip, and none of these measures is watch time. It also
   **Preview guides** show approximate safe areas for social overlays or titles without changing
   the exported video. Individual export supports manual layouts; batch export uses saved renders.
 
-### Startup updates (optional trust enrollment)
+### Startup updates
 
-Start EZProp checks for signed app-only releases once a trusted publisher key
-is installed. If there is no trusted update or the network is unavailable, it
-opens the installed build. See [startup update setup](docs/startup-updates.md).
+The official GitHub source ZIP already includes the public key beside
+**Start EzProp.cmd**. No separate key setup is needed. When you launch the
+extracted Windows copy, EZProp checks for a newer signed GitHub Release.
+If none is available or you're offline, it opens your installed copy.
+Git checkouts use Git to update. See [startup updates](docs/startup-updates.md).
 
 In **Discover > Research library**, **Reset quota** beside the 12-hour public clip count starts a fresh 200-clip allowance and queues one extra batch without deleting any findings or shifting the regular UTC schedule. One reset is available every two hours.
 

@@ -22,7 +22,7 @@ If the browser doesn't open, copy the address shown by the launcher. Closing a b
 
 ## Updating without losing your files
 
-- **Packaged copy:** Go to **Settings → EZProp updates → Check for updates**. The app installs only signed releases and restarts only when no jobs are queued or running.
+- **Official source ZIP:** Leave the included public key beside **Start EzProp.cmd**. The extracted copy checks for newer signed GitHub Releases at startup. You can also use **Settings → EZProp updates → Check for updates**; it won't restart while jobs are queued or running.
 - **Git checkout:** Finish your jobs, close EZProp, and run `git pull` from the project folder.
 - Back up and keep `data/`, `.env`, and `.streamlit/secrets.toml`. A fresh copy can reuse prepared tools from `%LOCALAPPDATA%\EZProp-Toolkits`, but doesn't automatically bring over your local projects.
 

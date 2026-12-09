@@ -27,3 +27,5 @@ This is a repository update, not a beta, tag, or GitHub Release. Public Buffer s
 
 
 - Follow-up: **Connect Cloudflare** now connects in one click on an enrolled device; manual setup is still available. Thirteen focused app tests and a live read-only connection check passed. No research was uploaded.
+
+- Setup clarification: the official source ZIP already includes the publisher public key. Extracted copies can check for signed releases; Git checkouts still use Git. No signed release was published by this change.

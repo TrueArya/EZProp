@@ -23,10 +23,11 @@ IF EZPROP DOESN'T OPEN
 
 UPDATES AND YOUR FILES
 
-For a packaged Windows copy, go to Settings > EZProp updates >
-Check for updates. Only signed releases are installed, and EZProp
-restarts only when processing is idle. Git users should follow the
-Git update instructions in README.md or docs/setup.md.
+The official GitHub source ZIP includes the public key. Leave it beside
+Start EzProp.cmd. The extracted copy checks for newer signed releases at
+startup. You can also go to Settings > EZProp updates > Check for updates.
+If no signed update is available or you're offline, EZProp opens as usual.
+If you cloned with Git, use git pull instead. See docs/setup.md.
 
 Keep your local data folder and settings. Closing a browser tab does not
 stop EZProp. Optional 14-day Trash cleanup is off by default.
