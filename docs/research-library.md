@@ -2,11 +2,14 @@
 
 ## On your PC
 
-Enable **Settings → General → Research library**. It is off by default. It
-archives eligible observations from the existing public researcher, which you
-can separately turn off with EZPROP_SHORTS_RESEARCH. When you enable the library
-it can reuse eligible observations already cached on your PC. Turning it off
-stops archiving and use of shared hints, but keeps previously saved files local.
+**Settings → General → Use shared research** is on by default. It reads any
+trusted configured or imported snapshot without contributing anything. Turn it
+off to stop reading; saved files are retained.
+
+**Contribute public research** is separate and off by default. It archives
+eligible public observations already cached or found by the existing researcher
+(EZPROP_SHORTS_RESEARCH can separately disable that background scan). Turning
+contributions off stops archiving and sending but doesn't stop reading shared data.
 
 The archive keeps one current observation per clip for up to 180 days, with a
 25,000-clip cap. It stores only platform, a fingerprint of the public clip ID,
@@ -16,14 +19,21 @@ an anonymity guarantee for the public post.
 
 No search or viewing history, raw titles, descriptions, links, media, transcripts,
 private projects, reviews, account identifiers, credentials, Twitch account samples,
-or private CSV observations are included. There are no automatic uploads. Do not
+or private CSV observations are included. Auto-share is off by default. Do not
 redistribute observations unless you have permission to do so.
 
 ## Between installations
 
-1. In **Discover → Research library → Prepare a contribution**, select approved
-   platforms, confirm permission, and download the bundle. Send it yourself to
-   your curator. Imported bundles are not re-exported in contributions.
+1. In **Discover → Research library → Share clip info**, select approved
+   platforms and confirm permission. Download the bundle to send yourself, or
+   click **Send to shared submissions** when the operator has configured an
+   existing separate, locally synced incoming directory via
+   EZPROP_RESEARCH_CONTRIBUTIONS_DIR. This never writes the curated snapshot.
+   Imported bundles are not re-exported in contributions.
+   To opt into future sharing, use the **Auto-share** switch and confirm the
+   platforms and private destination. It sends new eligible background
+   observations after each completed batch, not the existing archive. Turning
+   it off stops future sends. Changing the submissions folder requires fresh consent.
 2. A curator reviews contributions, then merges approved files, keeping one entry
    per clip and preferring the newer day:
 
@@ -35,7 +45,60 @@ redistribute observations unless you have permission to do so.
    trusted, locally synced JSON file. EZProp rereads it when accessing the library.
    No shared server, bundled data, or sync provider is configured by default.
 
+## Published benchmarks
+
+An approved-reader folder can also hold a separate aggregate short-video
+benchmark. Discover shows it as read-only reference material. It is not a
+contribution, does not count toward research totals, and never changes ranking.
+
+## Reviewed private pilot
+
+Keep unreviewed submissions separate. After checking permission and content, move
+approved JSON contributions to a local reviewed folder (maximum 20 per compile).
+One curator writes the snapshot. Preview first; this makes no changes or uploads:
+
+    .\.venv\Scripts\python.exe src/research_library.py --reviewed-inbox C:\EZPropTest\reviewed --output C:\EZPropTest\shared-research.json
+
+The preview shows counts, size, hint eligibility, and a review ID. For the branch
+test, use synthetic contributions and a disposable folder. To apply a reviewed
+snapshot, rerun the same command with --apply-review and the exact review ID.
+Changes to the inbox, current snapshot, or day require a new preview. If an input
+is invalid, no replacement is written. The last good snapshot remains readable
+while an update is being prepared.
+
+After verifying the disposable test, an authorized curator may point output at
+the private OneDrive snapshot. Readers point EZPROP_RESEARCH_LIBRARY_FILE at that
+local synced file, leave the default read setting on, then check the Shared library
+count in Discover. Keep an authorized backup before live replacement. This lock
+is local; don't run two curators from different PCs. Don't package a private
+snapshot in the beta or grant access as part of a test.
+
 Shared data stays separate from live platform counts and local review history.
 Only recent data with at least 25 different clips each on two supported platforms
 can guide the picker when local research is insufficient. This is a weak length
 hint, not a prediction of views.
+
+## Automatic approval pilot (curator only)
+
+Keep three separate locations: private incoming submissions, a private curator
+ledger outside the synced reader directory, and an approved-only directory.
+Grant named beta readers **view only** on the approved directory. Never share
+the parent, incoming directory, or ledger with readers. Restrict submissions
+to authenticated, approved contributors. Manual curator review stays available.
+
+Run this command on one always-on curator machine, once each hour on UTC
+boundaries (including 00:00 UTC). The same command records first receipt and
+publishes mature, unchanged submissions at the applicable midnight boundary.
+Nothing is backdated from file timestamps. Changed files restart the hold.
+Move pending files out of the intake to veto them. Archive processed files as
+needed; the inbox accepts at most 100 at a time. Only allow platforms whose
+redistribution terms you have verified. Permission is a curator decision.
+
+    .\.venv\Scripts\python.exe src/research_curator.py --inbox C:\EZPropPilot\incoming --output C:\EZPropPilot\approved\shared-research.json --ledger C:\EZPropCurator\receipts.sqlite3 --allow-platform PeerTube
+
+The 48-hour hold starts at first valid receipt on the curator machine. The
+first UTC midnight after it ends is the approval cutoff, so the wait is usually
+48 to 72 hours, plus any curator downtime. Only validated minimized public
+observations from allowed platforms are merged. Readers only receive the
+approved snapshot. The command does not set sharing permissions, install a
+schedule, run on reader PCs, or grant public access.

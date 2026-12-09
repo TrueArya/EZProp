@@ -9,6 +9,27 @@ from feeds import FEEDS, collect_feeds, group_stories, parse_feed, recording_lin
 
 
 class FeedTest(unittest.TestCase):
+    def test_source_only_licensing_additions_do_not_block_other_un_or_yale_coverage(self):
+        from feeds import publisher_source_only, story_source_only
+
+        for source in ("Associated Press", "AP Archive", "@Reuters", "Reuters Connect",
+                       "Open Yale Courses", "@YaleCourses", "UN Audiovisual Library of International Law"):
+            with self.subTest(source=source):
+                story = Story("Video", "https://example.org/read", source, "History", None,
+                              "https://www.youtube.com/watch?v=aaaaaaaaaaa")
+                self.assertTrue(story_source_only(story))
+        for url in ("https://newsroom.ap.org/video", "https://www.reutersconnect.com/item",
+                    "https://oyc.yale.edu/classics", "https://legal.un.org/avl/lectures",
+                    "https://www.un.org/law/avl"):
+            self.assertTrue(publisher_source_only(urls=(url,)), url)
+        for url in ("https://media.un.org/en/video", "https://legal.un.org/other",
+                    "https://legal.un.org/avlibrary", "https://www.yale.edu/news",
+                    "https://reuters.com.example.org/item"):
+            self.assertFalse(publisher_source_only(urls=(url,)), url)
+        self.assertFalse(publisher_source_only("United Nations"))
+        self.assertFalse(publisher_source_only("Independent AP analysis"))
+
+
     def test_top_stories_balance_freshness_engagement_and_specific_developments(self):
         from dataclasses import replace
         from datetime import datetime, timedelta, timezone
@@ -65,6 +86,7 @@ class FeedTest(unittest.TestCase):
         <entry><title>No stats</title><link href="https://example.org/no-stats"/></entry></feed>"""
         first, second = parse_feed(payload, "News", "Local", "https://example.org/")
         self.assertIsNone(first.published)
+        self.assertEqual(first.updated.day, 8)
         self.assertEqual((first.view_count, first.like_count), (120, 0))
         self.assertEqual((second.view_count, second.like_count), (None, None))
 

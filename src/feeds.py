@@ -2,6 +2,7 @@
 
 import math
 import re
+from unicodedata import normalize
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, replace
@@ -17,9 +18,87 @@ from xml.etree import ElementTree as ET
 import requests
 
 from publisher_articles import read_article_feed
+from health_media import HEALTH_DOWNLOADS, health_download
 from youtube import add_engagement_counts, link_thumbnail, unavailable_reason, video_id, video_post_date, youtube_url
 
+# Publisher bylines and known handles are compared exactly after normalization.
+# A mention in a title is not publisher identity.
+SOURCE_ONLY_PUBLISHERS = frozenset({
+    "foxnews", "foxbusiness", "reasontv", "reason", "reasonmagazine",
+    "aljazeera", "aljazeeraenglish", "ligonier", "ligonierministries",
+    "americanbattlefieldtrust", "battlefieldtrust", "historicroyalpalaces",
+    "cbnnews", "christianbroadcastingnetwork", "cbn", "oneamericanewsnetwork",
+    "oneamericanews", "oann", "movieclips", "fandangomovieclips", "focusfeatures",
+    "usfoodanddrugadministration", "foodanddrugadministration", "usfda", "fdagov", "fda",
+    "ap", "associatedpress", "theassociatedpress", "aparchive", "apnews", "apnewsroom",
+    "reuters", "reutersconnect", "reutersvideo", "openyalecourses", "yalecourses",
+    "unaudiovisuallibraryofinternationallaw",
+    "unitednationsaudiovisuallibraryofinternationallaw",
+})
+SOURCE_ONLY_DOMAINS = (
+    "foxnews.com", "foxbusiness.com", "reason.com", "reason.tv", "aljazeera.com",
+    "ligonier.org", "battlefields.org", "hrp.org.uk", "cbn.com", "cbnnews.com",
+    "oann.com", "fandango.com", "movieclips.com", "focusfeatures.com",
+    "ap.org", "apnews.com", "aparchive.com", "reuters.com", "reutersconnect.com", "oyc.yale.edu",
+)
+SOURCE_ONLY_CHANNELS = frozenset({"UCXIJgqnII2ZOINSWNOGFThA", "UC0uVZd8N7FfIZnPu0y7o95A",
+                                  "UCNye-wNBqNL5ZzHSJj3l8Bg", "UC_giJ3xlEL9jUF1YfJdzzuQ"})
+
+
+def publisher_source_only(*names, urls=()):
+    for name in names:
+        if not isinstance(name, str):
+            continue
+        if name in SOURCE_ONLY_CHANNELS:
+            return True
+        key = "".join(ch for ch in normalize("NFKC", name).casefold() if ch.isalnum())
+        if key in SOURCE_ONLY_PUBLISHERS:
+            return True
+    for url in urls:
+        if not url:
+            continue
+        try:
+            parts = urlsplit(url)
+            host = (parts.hostname or "").rstrip(".")
+        except ValueError:
+            continue
+        if any(host == domain or host.endswith("." + domain) for domain in SOURCE_ONLY_DOMAINS):
+            return True
+        # Scope this restriction to the audiovisual law library, not all UN media.
+        path = parts.path.casefold().rstrip("/")
+        if ((host == "legal.un.org" and (path == "/avl" or path.startswith("/avl/")))
+                or (host in {"un.org", "www.un.org"} and
+                    (path == "/law/avl" or path.startswith("/law/avl/")))):
+            return True
+    return False
+
+
+def reviewed_health_download(story):
+    if story.topic != HEALTH_TOPIC or story.restricted_recording:
+        return None
+    item = health_download(story.recording)
+    if item and (story.source, story.url) == (item.source, item.page):
+        return item
+    return None
+
+
+def story_source_only(story):
+    return story.topic == HEALTH_TOPIC or story.restricted_recording or publisher_source_only(
+        story.source, urls=(story.url, story.recording),
+    )
+
+
+HEALTH_TOPIC = "Health & Medicine"
+HEALTH_FEED_TYPES = {
+    "FDA MedWatch": "Safety alert", "UK MHRA": "Safety alert",
+    "European Medicines Agency": "Regulatory update", "FDA video": "Explainer / briefing",
+    "FDA social media toolkit": "Downloadable video",
+}
 FEEDS = {
+    "FDA MedWatch": (HEALTH_TOPIC, "https://www.fda.gov/about-fda/contact-fda/stay-informed/rss-feeds/medwatch/rss.xml"),
+    "UK MHRA": (HEALTH_TOPIC, "https://www.gov.uk/drug-device-alerts.atom"),
+    "European Medicines Agency": (HEALTH_TOPIC, "https://www.ema.europa.eu/en/new-human-medicine-new.xml"),
+    "FDA video": (HEALTH_TOPIC, "https://www.youtube.com/feeds/videos.xml?channel_id=UC_giJ3xlEL9jUF1YfJdzzuQ"),
     "NASA": ("Science & environment", "https://www.nasa.gov/news-release/feed/"),
     "Federal Reserve": ("Economics", "https://www.federalreserve.gov/feeds/press_all.xml"),
     "Bureau of Labor Statistics": ("Economics", "https://www.bls.gov/feed/bls_latest.rss"),
@@ -41,7 +120,7 @@ for name, channel in {
         f"https://www.youtube.com/feeds/videos.xml?channel_id={channel}",
     )
 
-TOPICS = ("Economics", "Science & environment", "Politics & society", "Christianity", "History")
+TOPICS = ("Economics", "Science & environment", "Politics & society", "Christianity", "History", HEALTH_TOPIC)
 ANCIENT_SOCIETIES = "Ancient societies, culture & religion"
 ANCIENT_PHILOSOPHY = "Ancient philosophy"
 HISTORY_FOCUSES = (ANCIENT_SOCIETIES, ANCIENT_PHILOSOPHY)
@@ -64,6 +143,7 @@ RIGHT_LEANING_ARCHIVES = {
     "True Conservative Minutes (Kick)": "https://kick.com/true-conservative-minutes/videos",
 }
 VIDEO_ARCHIVES = {
+    "FDA video": (HEALTH_TOPIC, "https://www.youtube.com/channel/UC_giJ3xlEL9jUF1YfJdzzuQ/videos"),
     "Federal Reserve": ("Economics", "@federalreserve"),
     "International Monetary Fund": ("Economics", "@IMF"),
     "World Bank": ("Economics", "@WorldBankGroup"),
@@ -136,6 +216,8 @@ class Story:
     view_count: int | None = None
     like_count: int | None = None
     followed: bool = False
+    updated: datetime | None = None
+    restricted_recording: bool = False
 
 
 class FeedLinks(HTMLParser):
@@ -267,7 +349,8 @@ def parse_feed(payload, source, topic, base):
             return int(value) if len(value) <= 20 and value.isascii() and value.isdecimal() else None
         stories.append(Story(title, url, source, topic, published_date(date), recording,
                              thumbnail=thumbnail, view_count=reported_count("views"),
-                             like_count=reported_count("likes")))
+                             like_count=reported_count("likes"),
+                             updated=published_date(item.findtext(f"{ATOM}updated"))))
     return stories
 
 
@@ -311,7 +394,9 @@ def group_stories(stories):
         seen_urls.add(story.url)
         terms = story_terms(story.title)
         match = next((index for index, previous in enumerate(titles)
-                      if terms and groups[index].followed == story.followed and matching_terms(terms, previous)), None)
+                      if terms and groups[index].followed == story.followed and
+                      (groups[index].topic == HEALTH_TOPIC) == (story.topic == HEALTH_TOPIC) and
+                      matching_terms(terms, previous)), None)
         if match is None:
             groups.append(story)
             titles.append(terms)
@@ -322,6 +407,8 @@ def group_stories(stories):
             groups[match] = replace(
                 existing,
                 recording=existing.recording or story.recording,
+                restricted_recording=existing.restricted_recording or bool(
+                    (use_related_video or same_recording) and story_source_only(story)),
                 thumbnail=existing.thumbnail or story.thumbnail,
                 view_count=story.view_count if use_related_video or (same_recording and existing.view_count is None)
                 else existing.view_count,
@@ -343,6 +430,12 @@ def collect_feeds(*, include_pbs, recordings_only=False):
             except (requests.RequestException, ET.ParseError, ValueError):
                 unavailable.append(source)
     return group_stories(story for story in stories if story.recording or not recordings_only), unavailable
+
+
+def reviewed_health_stories():
+    """Curated downloads belong in Discover, not in the incoming feed or research data."""
+    return [Story(item.title, item.page, item.source, HEALTH_TOPIC, None, item.url, thumbnail=item.thumbnail)
+            for item in HEALTH_DOWNLOADS]
 
 
 def followed_videos(item):
@@ -699,13 +792,14 @@ def merge_archive(stories, archives, unavailable_feeds, failures):
                     tags = tuple(dict.fromkeys((*existing.history_tags, *story.history_tags)))
                     catalog[story.recording] = replace(
                         existing, history_tags=tags,
+                        restricted_recording=existing.restricted_recording or story_source_only(story),
                         published=existing.published or (story.published if existing.url == existing.recording else None),
                         view_count=existing.view_count if existing.view_count is not None else story.view_count,
                         like_count=existing.like_count if existing.like_count is not None else story.like_count,
                     )
     return list(catalog.values()), unavailable_feeds, list(dict.fromkeys(failures[index] for index in sorted(failures)))
 
- 
+
 class ArchiveIndex:
     """Serve last good results immediately, with one bounded background scan per key."""
 

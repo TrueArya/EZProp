@@ -33,7 +33,60 @@ RANKING_CHECKPOINT_VERSION = 4
 CONTEXT_MARGIN_FRAMES = 3 * FPS
 RANKING_BATCH_WINDOWS = 36
 RANKING_SECTION_BYTES = 6000
-RESOLUTIONS = {"720 × 1280": (720, 1280), "1080 × 1920": (1080, 1920)}
+DEFAULT_ASPECT = "Vertical (9:16)"
+DEFAULT_RESOLUTION = "720 × 1280"
+ASPECT_RATIOS = {
+    DEFAULT_ASPECT: (9, 16),
+    "Landscape (16:9)": (16, 9),
+    "Square (1:1)": (1, 1),
+    "Portrait (4:5)": (4, 5),
+    "Classic (4:3)": (4, 3),
+}
+# Stable saved IDs: the numbers are reference dimensions for 9:16, not fixed shapes.
+RESOLUTIONS = {
+    "480 × 854": (480, 854),
+    DEFAULT_RESOLUTION: (720, 1280),
+    "1080 × 1920": (1080, 1920),
+    "1440 × 2560": (1440, 2560),
+    "2160 × 3840": (2160, 3840),
+}
+
+
+ASPECT_RATIO_HELP = (
+    "Aspect ratio is the shape of the video. Pick it for where people will watch.\n\n"
+    "- **9:16:** Full-screen vertical clips, like Shorts, Reels, or TikTok.\n"
+    "- **16:9:** Widescreen video for YouTube, monitors, and TVs.\n"
+    "- **1:1:** Square posts that fit neatly in a feed.\n"
+    "- **4:5:** A taller feed post without going full-screen.\n"
+    "- **4:3:** A classic TV shape, useful for older footage or slides.\n\n"
+    "Check the preview for cropping or padding when the source has a different shape."
+)
+RESOLUTION_HELP = (
+    "Resolution is the number of pixels in the export.\n\n"
+    "- **480p:** Small files for quick checks or low bandwidth.\n"
+    "- **720p:** Faster renders and smaller files for casual viewing.\n"
+    "- **1080p:** A good default for most finished videos.\n"
+    "- **1440p:** Extra detail for larger screens or sharp screen recordings.\n"
+    "- **2160p (4K):** For detailed source footage and large-screen viewing.\n\n"
+    "Higher settings take longer and use more space. They won't restore detail missing from the source."
+)
+
+
+def output_size(aspect, resolution):
+    if aspect not in ASPECT_RATIOS or resolution not in RESOLUTIONS:
+        raise ValueError("Choose a supported aspect ratio and resolution.")
+    x, y = ASPECT_RATIOS[aspect]
+    edge = RESOLUTIONS[resolution][0]
+    # Round to even pixels for H.264 / yuv420p. Keep standard 854x480 at 480p.
+    return tuple(2 * ((edge * n + min(x, y)) // (2 * min(x, y))) for n in (x, y))
+
+
+def resolution_label(aspect, resolution):
+    width, height = output_size(aspect, resolution)
+    short = min(width, height)
+    tier = "2160p (4K)" if short == 2160 else f"{short}p"
+    return f"{tier} | {width} × {height}"
+
 SOURCE_FRAMINGS = ("Auto speaker tracking", "Center crop", "Fit full source")
 IDEOLOGIES = (
     "Conservatism", "Christian Democracy", "Libertarianism", "Nationalism", "Fascism",
@@ -57,7 +110,7 @@ class ClipSettings:
 
 @dataclass(frozen=True)
 class ExportSettings:
-    resolution: str = "720 × 1280"
+    resolution: str = DEFAULT_RESOLUTION
     framing: str = "Auto speaker tracking"
     captions: bool = True
     text_color: str = "#FFFFFF"
@@ -68,6 +121,7 @@ class ExportSettings:
     first_speaker_color: str = "#FF7575"
     second_speaker_color: str = "#74B7FF"
     auto_speaker_colors: bool = False
+    aspect: str = DEFAULT_ASPECT
 
     @property
     def speaker_color_mode(self):
@@ -84,7 +138,7 @@ class ExportSettings:
 
     @property
     def size(self):
-        return RESOLUTIONS[self.resolution]
+        return output_size(self.aspect, self.resolution)
 
 ASS_HEADER = """[Script Info]
 ScriptType: v4.00+
@@ -168,8 +222,9 @@ def import_source(source, name, source_url, *, projects=None, youtube_id=None, l
             info = probe(staged_source or staging)
             streams = info["streams"]
             video = next((s for s in streams if s["codec_type"] == "video"), None)
-            if not video or not any(s["codec_type"] == "audio" for s in streams):
-                raise ValueError("The MP4 must contain both video and audio.")
+            if not video:
+                raise ValueError("The MP4 must contain a video track.")
+            has_audio = any(s["codec_type"] == "audio" for s in streams)
             duration = float(video.get("duration") or info["format"]["duration"])
             project.mkdir(exist_ok=True)
             if staged_source is not None:
@@ -179,7 +234,7 @@ def import_source(source, name, source_url, *, projects=None, youtube_id=None, l
                 except OSError:
                     shutil.copyfile(staged_source, staging)
             os.replace(staging, project / "source.mp4")
-            metadata = {"name": Path(name).name, "duration": duration}
+            metadata = {"name": Path(name).name, "duration": duration, "has_audio": has_audio}
             if ideology:
                 metadata["ideology"] = ideology
         if (metadata.get("url"), metadata.get("youtube_id"), metadata.get("link_host")) != (
@@ -200,41 +255,13 @@ def import_source(source, name, source_url, *, projects=None, youtube_id=None, l
 def transcribe(project, duration, report):
     provider = os.getenv("TRANSCRIPTION_PROVIDER", "local")
     if provider == "local":
-        import numpy as np
-        from faster_whisper import WhisperModel
+        from speech_local import transcribe_samples
 
-        model_name = os.getenv("WHISPER_MODEL")
-        pinned = os.getenv("EZPROP_PINNED_WHISPER")
-        if not model_name and pinned:
-            from setup_first_run import valid
-
-            if not valid(Path(pinned)):
-                raise RuntimeError("The prepared speech model failed verification. Follow the README to repair it.")
-            model_name = pinned
-        model_name = model_name or "base"
-        if (ROOT / model_name).is_dir():
-            model_name = str(ROOT / model_name)
-        model = WhisperModel(
-            model_name, device="cpu", compute_type="int8",
-            cpu_threads=min(8, os.cpu_count() or 1),
-        )
         report("Preparing audio for transcription")
         samples = run("ffmpeg", "-v", "error", *MP4_INPUT, "-i", project / "source.mp4", "-vn",
                       "-af", "aresample=async=1:first_pts=0",
                       "-ac", 1, "-ar", 16000, "-f", "f32le", "pipe:1")
-        report("Transcribing audio")
-        segments, _ = model.transcribe(
-            np.frombuffer(samples, dtype="<f4"), beam_size=3,
-            word_timestamps=True, vad_filter=True,
-        )
-        words = []
-        last_update = -1
-        for segment in segments:
-            words.extend([word.start, word.end, word.word.strip()] for word in segment.words)
-            if int(segment.end // 60) > last_update:
-                last_update = int(segment.end // 60)
-                report(f"Transcribing · {segment.end:.0f} / {duration:.0f} seconds")
-        return words
+        return transcribe_samples(samples, duration, report, ROOT)
     if provider != "openai":
         raise ValueError("TRANSCRIPTION_PROVIDER must be local or openai.")
     key = openai_key()
@@ -272,7 +299,7 @@ def sentences(words):
 
 
 def ranking_provider():
-    return os.getenv("RANKING_PROVIDER", os.getenv("EZPROP_DEFAULT_RANKING_PROVIDER", "ollama"))
+    return os.getenv("RANKING_PROVIDER", os.getenv("EZPROP_DEFAULT_RANKING_PROVIDER", "basic"))
 
 
 def picker_learning_available():
@@ -839,6 +866,9 @@ def clip_file(project, clip_id):
 
 def render_marker(settings, caption_revision=None):
     export = asdict(settings)
+    if settings.aspect == DEFAULT_ASPECT:
+        # An old vertical render still matches exactly. No forced re-encode.
+        del export["aspect"]
     uses_speakers = settings.captions and settings.speaker_color_mode != "Off"
     if not (uses_speakers and settings.auto_speaker_colors):
         del export["auto_speaker_colors"]
@@ -903,8 +933,12 @@ def encode_clip(source, clip, words, work, settings, *, size=None, framing=None,
     width, height = size or settings.size
     models = DATA.parent / "models"
     if framing is None and settings.framing == "Auto speaker tracking":
-        with measure("framing"):
-            framing = plan_framing(run, source, start, end, words, models, (width, height))
+        if clip.get("visual_only"):
+            # Silent footage has no speaker to follow. Preserve the original composition.
+            framing = Framing(fit_full_source(width, height))
+        else:
+            with measure("framing"):
+                framing = plan_framing(run, source, start, end, words, models, (width, height))
     if settings.framing == "Center crop":
         framing = Framing(center_crop(width, height))
     elif settings.framing == "Fit full source":
@@ -916,7 +950,7 @@ def encode_clip(source, clip, words, work, settings, *, size=None, framing=None,
     tail = "tpad=stop_mode=clone:stop_duration=0.1"
     filters = (manual_filter(settings.framing, (width, height), panels, FPS) + "[composed]" + tail
                if manual else f"{framing.video_filter},{tail}")
-    if settings.captions:
+    if settings.captions and words:
         speaker_turns = ()
         if settings.speaker_color_mode != "Off":
             with measure("speaker_detection"):
@@ -944,7 +978,7 @@ def encode_clip(source, clip, words, work, settings, *, size=None, framing=None,
         "-vf", filters, "-map", "0:v:0")
     with measure("encoding"):
         run("ffmpeg", "-v", "error", "-ss", f"{start:.9f}", *MP4_INPUT, "-i", source,
-            *video_args, "-map", "0:a:0",
+            *video_args, "-map", "0:a:0?",
             "-frames:v", clip["end"] - clip["start"], "-t", f"{end - start:.9f}",
             "-c:v", "libx264", "-preset", "veryfast", "-crf", 20, "-pix_fmt", "yuv420p",
             "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", "clip.mp4", cwd=work)
@@ -963,6 +997,9 @@ def load_transcript(project, duration, report, *, measure=nullcontext):
     report("Loading the transcription model")
     with measure("transcription"):
         words = transcribe(project, duration, report)
+        if os.getenv("TRANSCRIPTION_PROVIDER", "local") == "openai":
+            from speech_local import normalize_timed_words
+            words = normalize_timed_words(words, duration)
         write_json(transcript_path, words)
     return words
 
@@ -970,19 +1007,38 @@ def load_transcript(project, duration, report, *, measure=nullcontext):
 def process(project, report=print, *, speaker_exchange=False, retry_selection=False,
             render_progress=None, measure=nullcontext, step=lambda _: None):
     clips, export = project_settings(project)
-    duration = read_json(project / "source.json")["duration"]
-    if not (project / "transcript.json").is_file():
-        step("Transcribing")
-    words = load_transcript(project, duration, report, measure=measure)
+    metadata = read_json(project / "source.json")
+    duration = metadata["duration"]
+    # Older imports required an audio stream; absent metadata on those projects
+    # therefore means there is audio. Transcript failures still propagate.
+    has_audio = metadata.get("has_audio", True)
+    if has_audio:
+        if not (project / "transcript.json").is_file():
+            step("Transcribing")
+        words = load_transcript(project, duration, report, measure=measure)
+    else:
+        words = []
+        if not (project / "transcript.json").is_file():
+            write_json(project / "transcript.json", words)
+    has_speech = any(any(char.isalnum() for char in word[2]) for word in words)
+    if not has_speech:
+        words = []
+        if speaker_exchange:
+            return None
     picks_path = project / "picks.json"
     checkpoint = project / "ranking-progress.json"
     picks = read_json(picks_path) if picks_path.exists() else None
     if picks is None or (retry_selection and not picks):
         step("Finding moments")
         with measure("ranking"):
-            from picker_learning import profile_for
-            profile = profile_for(project.parent, FPS, exclude=project) if picker_learning_available() else None
-            picks = rank(words, duration, report, clips, checkpoint=checkpoint, profile=profile)
+            if has_speech:
+                from picker_learning import profile_for
+                profile = profile_for(project.parent, FPS, exclude=project) if picker_learning_available() else None
+                picks = rank(words, duration, report, clips, checkpoint=checkpoint, profile=profile)
+            else:
+                from silent_clip import rank_visual_clips
+                report("Looking for visual moments; no speech was transcribed")
+                picks = rank_visual_clips(project / "source.mp4", duration, clips, can_voiceover=not has_audio)
             write_json(picks_path, picks)
     checkpoint.unlink(missing_ok=True)
     exchange, framing = None, None
@@ -995,17 +1051,20 @@ def process(project, report=print, *, speaker_exchange=False, retry_selection=Fa
         exchange, framing = match
         picks.insert(0, exchange)
         write_json(picks_path, picks)
-    if picks:
+    from publishing import read_review, review_decision
+    decisions = read_review(project)["clips"]
+    active_picks = [clip for clip in picks if review_decision(decisions.get(str(clip["id"]), {})) != "Purged"]
+    if active_picks:
         step("Rendering")
     if render_progress is not None:
-        render_progress(0, len(picks))
-    for position, clip in enumerate(picks, 1):
-        report(f"Framing and rendering clip {position} of {len(picks)}")
+        render_progress(0, len(active_picks))
+    for position, clip in enumerate(active_picks, 1):
+        report(f"Framing and rendering clip {position} of {len(active_picks)}")
         render(project, clip, words, framing=framing if clip is exchange else None,
                settings=export, measure=measure)
         if render_progress is not None:
-            render_progress(position, len(picks))
-    return picks
+            render_progress(position, len(active_picks))
+    return active_picks
 
 
 def exchange_windows(words, duration, settings=ClipSettings()):

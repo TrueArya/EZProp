@@ -1,11 +1,9 @@
-import hashlib
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
 
 import creator_voices
-from setup_narration import allowed, valid
 from video_creator import Scene, _key, build
 
 class TestNarrationVoices(unittest.TestCase):
@@ -39,15 +37,3 @@ class TestNarrationVoices(unittest.TestCase):
         self.assertNotEqual(key(spoken, "af_heart", "Natural"), key(spoken, "am_fenrir", "Natural"))
         self.assertNotEqual(key(spoken, "af_heart", "Natural"), key(spoken, "af_heart", "Calm"))
         self.assertEqual(key(silent, "af_heart", "Natural"), key(silent, "am_fenrir", "Upbeat"))
-
-    def test_download_checks_size_digest_and_origin(self):
-        with tempfile.TemporaryDirectory() as folder:
-            file = Path(folder) / "asset"
-            file.write_bytes(b"test")
-            digest = hashlib.sha256(b"test").hexdigest()
-            self.assertTrue(valid(file, 4, digest))
-            self.assertFalse(valid(file, 5, digest))
-            self.assertFalse(valid(file, 4, "ab"*32))
-        self.assertTrue(allowed("https://release-assets.githubusercontent.com/a"))
-        self.assertFalse(allowed("http://github.com/a"))
-        self.assertFalse(allowed("https://github.com.example.org/a"))

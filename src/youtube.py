@@ -99,6 +99,7 @@ def search_youtube(query):
         videos.append({
             "url": youtube_url(identifier),
             "title": entry["title"], "channel": entry.get("channel") or entry.get("uploader"),
+            "channel_id": entry.get("channel_id"), "uploader_id": entry.get("uploader_id"),
             "duration": entry.get("duration"),
             "post_date": video_post_date(entry),
             **{field: entry[field] for field in ENGAGEMENT_FIELDS if entry.get(field) is not None},
@@ -199,7 +200,7 @@ def import_video_link(url, *, projects=None, measure=nullcontext, ideology="", o
         if (binary := shutil.which(runtime))
     }
     if identifier and not js_runtimes:
-        raise ValueError("Install Deno or Node.js and put it on PATH to import YouTube videos.")
+        raise ValueError("YouTube link import needs an existing JavaScript runtime. This beta does not install one. Use an authorized MP4 upload instead.")
     ffmpeg = shutil.which(os.getenv("FFMPEG", "ffmpeg"))
     if not ffmpeg:
         raise ValueError("FFmpeg must be on PATH or set in .env to import video links.")

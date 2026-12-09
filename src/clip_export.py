@@ -10,16 +10,12 @@ from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
 
-from pipeline import FPS, caption_cues, clip_file, encode_clip, project_settings, read_json, render_is_current
+from pipeline import ASPECT_RATIOS, FPS, caption_cues, clip_file, encode_clip, output_size, project_settings, read_json, render_is_current
 from publishing import REVIEW_LOCK, read_review
 from subtitle_edits import effective_words, revision as subtitle_revision
+from update_control import protect_work
 
 
-ASPECT_RATIOS = {
-    "Vertical (9:16)": (9, 16),
-    "Landscape (16:9)": (16, 9),
-    "Square (1:1)": (1, 1),
-}
 CAPTION_MODES = ("Burned in", "Separate SRT", "None")
 SAFE_ZONES = ("Off", "Social overlays", "Title safe")
 
@@ -35,6 +31,8 @@ def safe_insets(aspect, guide):
             "Vertical (9:16)": (12, 20, 26, 8),
             "Square (1:1)": (10, 12, 21, 8),
             "Landscape (16:9)": (8, 10, 15, 8),
+            "Portrait (4:5)": (10, 12, 21, 8),
+            "Classic (4:3)": (8, 10, 15, 8),
         }[aspect]
     raise ValueError("Choose a valid safe-zone guide.")
 
@@ -86,7 +84,8 @@ def srt_captions(words, start, end):
     return "\n".join(cues)
 
 
-def prepare_export(project, clip, work, aspect, caption_mode, framing, margin, *, panels=None):
+@protect_work
+def prepare_export(project, clip, work, aspect, caption_mode, framing, margin, *, panels=None, resolution=None):
     """Render a copy without changing review state or the project's original media."""
     source = project / "source.mp4"
     transcript = project / "transcript.json"
@@ -99,9 +98,7 @@ def prepare_export(project, clip, work, aspect, caption_mode, framing, margin, *
         words = effective_words(project, clip, words)
     settings = replace(project_settings(project)[1], framing=framing,
                        captions=caption_mode == "Burned in", bottom_margin=margin)
-    unit_x, unit_y = ASPECT_RATIOS[aspect]
-    scale = min(settings.size) // min(unit_x, unit_y)
-    size = unit_x * scale, unit_y * scale
+    size = output_size(aspect, settings.resolution if resolution is None else resolution)
     if caption_mode == "Separate SRT":
         (work / "clip.srt").write_text(
             srt_captions(words, clip["start"] / FPS, clip["end"] / FPS), encoding="utf-8",
@@ -109,16 +106,17 @@ def prepare_export(project, clip, work, aspect, caption_mode, framing, margin, *
     encode_clip(source, clip, words, work, settings, size=size, panels=panels)
 
 
-def export_stem(source_title, clip_id, start, aspect):
+def export_stem(source_title, clip_id, start, aspect, resolution=None):
     title = re.sub(r'[<>:"/\\|?*\x00-\x1f]', " ", source_title)
     title = " ".join(title.split()).strip(". ")[:70].rstrip(". ") or "EZProp"
-    width, height = ASPECT_RATIOS[aspect]
+    width, height = ASPECT_RATIOS[aspect] if resolution is None else output_size(aspect, resolution)
     seconds = start // FPS
     hours, remainder = divmod(seconds, 3600)
     minutes, seconds = divmod(remainder, 60)
     return f"{title} - Clip {clip_id} - {hours:02}-{minutes:02}-{seconds:02} - {width}x{height}"
 
 
+@protect_work
 def save_export(project, clip_id, work, folder, stem, *, expected_subtitles=None):
     video = work / "clip.mp4"
     subtitles = work / "clip.srt"
@@ -159,6 +157,7 @@ def save_export(project, clip_id, work, folder, stem, *, expected_subtitles=None
 
 
 
+@protect_work
 def save_approved_batch(rows, folder, *, include_srt=True):
     """Copy checked renders and saved post copy into one new local folder."""
     if not 1 <= len(rows) <= 50:

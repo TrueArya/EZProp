@@ -13,18 +13,22 @@ from html import escape
 from pathlib import Path
 
 from clip_export import srt_timestamp
+from pipeline import ASPECT_RATIOS, DEFAULT_ASPECT, DEFAULT_RESOLUTION, output_size
+from update_control import protect_work
 from creator_import_tracks import combine_cues, offset_cues, read_srt
 from creator_credits import CARD_SECONDS, card_image, visual_credits
 from creator_voices import WINDOWS, neural_speak, validate as validate_voice
-from creator_editing import CaptionStyle, FIT, TRANSITIONS, captions_ass, transition_graph
+from creator_editing import CaptionStyle, EXIT_TRANSITIONS, FIT, TRANSITIONS, captions_ass, transition_graph
 
+ROOT = Path(__file__).resolve().parents[1]
 MAX_SCENES = 6
 MAX_MEDIA = 20 * 1024 * 1024
 MAX_MUSIC = 10 * 1024 * 1024
+MAX_AUDIO_TRACKS = 3  # Includes the primary music lane.
 MAX_DURATION = 75
 FPS = 24
 RATE = 24000
-FORMATS = {"Vertical (9:16)": (720, 1280), "Landscape (16:9)": (1280, 720), "Square (1:1)": (720, 720)}
+FORMATS = {aspect: output_size(aspect, DEFAULT_RESOLUTION) for aspect in ASPECT_RATIOS}
 CAPTIONS = ("Burned in", "Separate SRT", "Off")
 PALETTES = ((22, 17, 35), (18, 39, 43), (49, 26, 41), (26, 33, 52))
 
@@ -58,6 +62,25 @@ class Media:
 
 
 @dataclass(frozen=True)
+class AudioTrack:
+    media: Media
+    level: float = .12
+    start: float = 0
+    end: float = 0  # Zero uses the file or project end.
+    fade: bool = False
+
+    def validate(self):
+        _validate_media(self.media, "music")
+        if self.media is None:
+            raise ValueError("Choose an audio file for each added track.")
+        if not 0 <= self.level <= .3:
+            raise ValueError("Music volume must be between 0% and 30%.")
+        if (any(type(value) not in (float, int) or not 0 <= value <= MAX_DURATION
+                for value in (self.start, self.end)) or self.end and self.end <= self.start):
+            raise ValueError("Music end must be after its start. Set end to 0 to play to the end.")
+
+
+@dataclass(frozen=True)
 class Scene:
     title: str
     narration: str
@@ -68,8 +91,10 @@ class Scene:
     transition: str = "Cut"
     hold: float = 0  # Minimum scene length; unused trailing audio is silence.
 
+    exit_transition: str = EXIT_TRANSITIONS[0]
+
     def __post_init__(self):
-        if self.fit not in FIT or self.transition not in TRANSITIONS:
+        if self.fit not in FIT or self.transition not in TRANSITIONS or self.exit_transition not in EXIT_TRANSITIONS:
             raise ValueError("Choose valid scene framing and transitions.")
         if type(self.hold) not in (float,int) or not 0<=self.hold<=30:
             raise ValueError("Scene duration must be between 0 and 30 seconds.")
@@ -223,8 +248,10 @@ def _validate_media(media,kind):
             raise ValueError("A scene clip is not a supported Ogg video file.")
     elif len(data)>MAX_MUSIC or not (
             suffix==".wav" and data[:4]==b"RIFF" and data[8:12]==b"WAVE"
+            or suffix==".ogg" and kind=="music" and data.startswith(b"OggS")
             or suffix==".mp3" and (data[:3]==b"ID3" or len(data)>=2 and data[0]==255 and data[1]&224==224)):
-        raise ValueError(f"{kind.capitalize()} must be a local MP3 or WAV file under 10 MB.")
+        formats="MP3, WAV, or Ogg" if kind=="music" else "MP3 or WAV"
+        raise ValueError(f"{kind.capitalize()} must be a {formats} file up to 10 MB.")
 
 
 def _scene_video(scene,size,frames,work):
@@ -258,7 +285,8 @@ def _scene_video(scene,size,frames,work):
     trim=f"trim=duration={scene.trim_end-scene.trim_start:.3f},setpts=PTS-STARTPTS," if not image and scene.trim_end else ""
     v=f"{trim}{layout},setsar=1,fps={FPS},tpad=stop_mode=clone:stop_duration=30"
     ff([*args,"-abort_on","empty_output","-map","0:v:0","-an","-sn","-dn","-vf",v,"-frames:v",frames,
-        "-c:v","libx264","-preset","veryfast","-crf","23","-pix_fmt","yuv420p","scene.mp4"],work)
+        "-c:v","libx264","-preset","veryfast","-crf","23","-pix_fmt","yuv420p","scene.mp4"],work,
+       timeout=240 if min(size) >= 1440 else 75)
 
 
 def _key(scene,size,voice_signature=()):
@@ -292,7 +320,7 @@ def _audio_input(args, work, stem, asset):
     return name,fmt
 
 
-def _voice_duration(work, name, fmt):
+def _voice_duration(work, name, fmt, *, label="voice"):
     try:
         raw=_tool(os.getenv("FFPROBE","ffprobe"),
                   ["-v","error","-protocol_whitelist","file","-f",fmt,
@@ -302,7 +330,35 @@ def _voice_duration(work, name, fmt):
             raise ValueError
         return seconds
     except (RuntimeError,OSError,ValueError,KeyError,TypeError) as exc:
-        raise ValueError("The imported voice file could not be read as MP3 or WAV.") from exc
+        raise ValueError(f"The imported {label} file could not be read.") from exc
+
+
+def visual_duration(asset):
+    """Read the local video duration before splitting its source trims."""
+    from tempfile import TemporaryDirectory
+
+    _validate_media(asset, "visual")
+    suffix = Path(asset.name).suffix.lower()
+    fmt = {".mp4": "mov", ".webm": "matroska", ".ogv": "ogg"}[suffix]
+    with TemporaryDirectory(prefix="ezprop-visual-probe-") as tmp:
+        folder = Path(tmp)
+        name = "visual" + suffix
+        (folder / name).write_bytes(asset.data)
+        args = ["-v", "error", "-protocol_whitelist", "file", "-f", fmt]
+        if fmt == "mov":
+            args += ["-enable_drefs", "0"]
+        try:
+            raw = _tool(os.getenv("FFPROBE", "ffprobe"),
+                        [*args, "-select_streams", "v:0", "-show_entries",
+                         "stream=duration:format=duration", "-of", "json", name], folder, 10)
+            info = json.loads(raw)
+            stream = info["streams"][0]
+            seconds = float(stream.get("duration") or info["format"]["duration"])
+            if not math.isfinite(seconds) or seconds <= 0:
+                raise ValueError
+            return seconds
+        except (OSError, RuntimeError, ValueError, KeyError, IndexError, TypeError) as exc:
+            raise ValueError("Couldn't read this scene visual's duration to split it.") from exc
 
 
 def _mix_track(filters, base, index, *, offset, span, output, processing="", fade=""):
@@ -324,12 +380,21 @@ class _VideoSegment:
     transition: str = "Cut"
 
 
-def _video_inputs(segments, output, transition_ms):
+def _video_inputs(segments, output, transition_ms, story_count, final):
     """Use the same segment order for both FFmpeg assembly paths."""
     (output/"scenes.txt").write_text(
         "".join(f"file '{segment.file}'\n" for segment in segments),encoding="ascii")
-    filters,video_out=transition_graph([segment.frames for segment in segments],
-                                       [segment.transition for segment in segments],transition_ms,FPS)
+    # Credit cards always follow the completed scene transition.
+    cuts,video_out=transition_graph([segment.frames for segment in segments[:story_count]],
+                                   [segment.transition for segment in segments[:story_count]],
+                                   transition_ms,FPS,final=final)
+    filters=list(cuts)
+    if video_out and story_count < len(segments):
+        for index in range(story_count,len(segments)):
+            filters.append(f"[{index}:v:0]fps={FPS},settb=1/{FPS},setpts=PTS-STARTPTS,format=yuv444p[credit{index}]")
+        refs="".join(f"[credit{index}]" for index in range(story_count,len(segments)))
+        filters.append(f"[{video_out}]{refs}concat=n={len(segments)-story_count+1}:v=1:a=0[withcredits]")
+        video_out="withcredits"
     if video_out is None:
         return ["-protocol_whitelist","file","-safe","0","-f","concat","-i","scenes.txt"],filters,"0:v",1
     inputs=[value for segment in segments
@@ -337,18 +402,32 @@ def _video_inputs(segments, output, transition_ms):
     return inputs,filters,f"[{video_out}]",len(segments)
 
 
-def build(scenes,root,aspect="Vertical (9:16)",caption_mode="Burned in",music=None,music_level=.12,*,
-          speech=speak, style=None, transition_ms=500, music_fade=False, music_start=0, music_end=0, end_credits=False,
+def new_creator_workspace():
+    """Keep desktop creator inputs and render artifacts in per-user local scratch."""
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    parent = Path(local_app_data) if local_app_data else None
+    if parent is None or not parent.is_absolute() or str(parent).startswith(("\\\\", "//")):
+        raise OSError("A local Windows AppData folder is required for Create video.")
+    scratch = parent / "EZProp" / "CreatorScratch"
+    scratch.mkdir(parents=True, exist_ok=True)
+    return __import__("tempfile").TemporaryDirectory(prefix="session-", dir=scratch)
+
+
+@protect_work
+def build(scenes,root,aspect=DEFAULT_ASPECT,caption_mode="Burned in",music=None,music_level=.12,*,
+          resolution=DEFAULT_RESOLUTION, speech=speak, style=None, transition_ms=500, music_fade=False, music_start=0, music_end=0, end_credits=False,
           imported_voice=None, voice_start=0, imported_captions=None, captions_start=0,
-          narrator=WINDOWS, delivery="Natural"):
+          narrator=WINDOWS, delivery="Natural", auto_voice_captions=False,
+          voice_transcriber=None, audio_tracks=()):
     validate_voice(narrator, delivery)
     if narrator != WINDOWS:
         speech = partial(neural_speak, profile=narrator, delivery=delivery)
     style=CaptionStyle() if style is None else style
     if not isinstance(style,CaptionStyle):
         raise ValueError("Choose valid caption style settings.")
-    if aspect not in FORMATS or caption_mode not in CAPTIONS or not 1<=len(scenes)<=MAX_SCENES:
-        raise ValueError("Choose an aspect, captions, and 1 to 6 scenes.")
+    if caption_mode not in CAPTIONS or not 1<=len(scenes)<=MAX_SCENES:
+        raise ValueError("Choose captions and 1 to 6 scenes.")
+    size = output_size(aspect, resolution)
     if not 0<=music_level<=.3:
         raise ValueError("Music volume must be between 0% and 30%.")
     if (any(type(value) not in (float,int) or not 0<=value<=MAX_DURATION for value in (music_start,music_end))
@@ -358,7 +437,12 @@ def build(scenes,root,aspect="Vertical (9:16)",caption_mode="Burned in",music=No
         if scene.narration.strip() or scene.hold < .5:
             phrase_chunks(scene.narration)
         _validate_media(scene.visual,"visual")
-    _validate_media(music,"music")
+    tracks = ([AudioTrack(music, music_level, music_start, music_end, music_fade)] if music else [])
+    tracks.extend(audio_tracks)
+    if len(tracks) > MAX_AUDIO_TRACKS or any(not isinstance(track, AudioTrack) for track in tracks):
+        raise ValueError(f"Add up to {MAX_AUDIO_TRACKS} audio tracks.")
+    for track in tracks:
+        track.validate()
     _validate_media(imported_voice,"imported voice")
     if any(type(v) not in (float,int) or not 0<=v<=MAX_DURATION for v in (voice_start,captions_start)):
         raise ValueError("Imported track starts must be between 0 and 75 seconds.")
@@ -366,6 +450,16 @@ def build(scenes,root,aspect="Vertical (9:16)",caption_mode="Burned in",music=No
     if type(end_credits) is not bool:
         raise ValueError("Choose whether to include an end card.")
     credit_entries=visual_credits(scenes)
+    audio_credits = {}
+    for track in tracks:
+        if track.media.credit:
+            audio_credits[track.media.credit] = track.fade or audio_credits.get(track.media.credit, False)
+    for credit, faded in audio_credits.items():
+        changes = "mixed with video, volume adjusted, trimmed to project"
+        credit_entries.append(credit + "\nChanges in this video: " + changes +
+                              (", fades applied." if faded else "."))
+    if auto_voice_captions and (not imported_voice or caption_mode=="Off"):
+        raise ValueError("Add an imported voice and enable caption output to transcribe it.")
     import shutil
     cache=root/"scenes"
     cache.mkdir(parents=True,exist_ok=True)
@@ -383,9 +477,11 @@ def build(scenes,root,aspect="Vertical (9:16)",caption_mode="Burned in",music=No
         frames=0
         audio=bytearray()
         all_cues,segments,timeline=[],[],[]
-        for scene in scenes:
-            path,value=_scene(scene,FORMATS[aspect],cache,speech,(narrator,delivery))
-            segments.append(_VideoSegment(f"../scenes/{path.name}/scene.mp4",value["frames"],scene.transition))
+        for i,scene in enumerate(scenes):
+            path,value=_scene(scene,size,cache,speech,(narrator,delivery))
+            outgoing=scenes[i-1].exit_transition if i else EXIT_TRANSITIONS[0]
+            effect=scene.transition if outgoing==EXIT_TRANSITIONS[0] else outgoing
+            segments.append(_VideoSegment(f"../scenes/{path.name}/scene.mp4",value["frames"],effect))
             timeline.append({"seconds":value["frames"]/FPS,"cues":value["cues"]})
             offset=frames/FPS
             all_cues.extend((offset+left,offset+right,line) for left,right,line in value["cues"])
@@ -397,46 +493,65 @@ def build(scenes,root,aspect="Vertical (9:16)",caption_mode="Burned in",music=No
         extra_cues=offset_cues(imported_cues,captions_start,story_duration)
         if imported_cues and caption_mode!="Off" and not extra_cues:
             raise ValueError("Imported captions begin after the last scene. Move them left on the timeline.")
-        all_cues=combine_cues(all_cues,extra_cues)
         if imported_voice and voice_start>=story_duration:
             raise ValueError("Imported voice starts after the last scene. Move it left on the timeline.")
         if end_credits and credit_entries:
             for index,entry in enumerate(credit_entries,1):
                 directory=output/f"credit-{index}"
                 directory.mkdir()
-                visual=Media("credit.png",card_image(entry,FORMATS[aspect],index,len(credit_entries)))
+                visual=Media("credit.png",card_image(entry,size,index,len(credit_entries)))
                 length=CARD_SECONDS*FPS
-                _scene_video(Scene("Visual credits","",visual),FORMATS[aspect],length,directory)
+                _scene_video(Scene("Visual credits","",visual),size,length,directory)
                 segments.append(_VideoSegment(f"{directory.name}/scene.mp4",length))
             audio.extend(_silence(CARD_SECONDS*len(credit_entries)))
         duration=sum(segment.frames for segment in segments)/FPS
         (output/"timeline.json").write_text(json.dumps(timeline),encoding="utf-8")
-        if music and story_duration<=music_start:
-            raise ValueError("Music starts after the video ends. Choose an earlier start.")
+        if any(story_duration <= track.start for track in tracks):
+            raise ValueError("An audio track starts after the video ends. Choose an earlier start.")
         _wav(output/"narration.wav",audio)
-        srt="\n\n".join(f"{i}\n{srt_timestamp(round(a*1000))} --> {srt_timestamp(round(b*1000))}\n{escape(line,quote=False)}"
-                         for i,(a,b,line) in enumerate(all_cues,1))+"\n"
-        (output/"video.srt").write_text(srt,encoding="utf-8")
-        inputs,filters,video_ref,narration_index=_video_inputs(segments,output.resolve(),transition_ms)
+        final=scenes[-1].exit_transition
+        inputs,filters,video_ref,narration_index=_video_inputs(segments,output.resolve(),transition_ms,len(scenes),
+                                                               "Cut" if final==EXIT_TRANSITIONS[0] else final)
         inputs+=["-protocol_whitelist","file","-f","wav","-i","narration.wav"]
         audio_ref=f"{narration_index}:a"
-        if music:
-            _audio_input(inputs,output,"music",music)
-            span=min(story_duration,music_end or story_duration)-music_start
+        measured_audio = []
+        for i, track in enumerate(tracks):
+            name,fmt=_audio_input(inputs,output,f"audio-{i}",track.media)
+            seconds=_voice_duration(output,name,fmt,label="audio")
+            measured_audio.append(seconds)
+            span=min(seconds,min(story_duration,track.end or story_duration)-track.start)
             tail=min(.8,span/2)
             fade=(f",afade=t=in:d={min(.2,span/2):.5f},"
-                  f"afade=t=out:st={span-tail:.5f}:d={tail:.5f}") if music_fade else ""
-            audio_ref=_mix_track(filters,audio_ref,narration_index+1,offset=music_start,span=span,
-                                 output="music_mix",processing=f"volume={music_level:.2f},apad,",fade=fade)
+                  f"afade=t=out:st={span-tail:.5f}:d={tail:.5f}") if track.fade else ""
+            audio_ref=_mix_track(filters,audio_ref,narration_index+1+i,offset=track.start,span=span,
+                                 output=f"audio_mix_{i}",processing=f"volume={track.level:.2f},",fade=fade)
+        (output/"audio-durations.json").write_text(json.dumps(measured_audio),encoding="utf-8")
         if imported_voice:
             name,fmt=_audio_input(inputs,output,"voice",imported_voice)
-            voice_index=narration_index+1+int(bool(music))
+            voice_index=narration_index+1+len(tracks)
             seconds=_voice_duration(output,name,fmt)
             (output/"imported-voice.json").write_text(json.dumps(seconds),encoding="utf-8")
             audio_ref=_mix_track(filters,audio_ref,voice_index,offset=voice_start,
                                  span=min(seconds,story_duration-voice_start),output="voice_mix")
+            if auto_voice_captions:
+                from creator_import_tracks import caption_words
+                from speech_local import transcribe_samples
+                span=min(seconds,story_duration-voice_start)
+                raw=ff(["-protocol_whitelist","file","-f",fmt,"-i",name,"-t",f"{span:.6f}",
+                        "-ac","1","-ar","16000","-f","f32le","pipe:1"],output)
+                if voice_transcriber is None:
+                    voice_transcriber=lambda samples: transcribe_samples(samples,span,lambda _: None,ROOT,
+                                                                         local_only=True)
+                relative=caption_words(voice_transcriber(raw))
+                generated=offset_cues(relative,voice_start,story_duration)
+                extra_cues=combine_cues(generated,extra_cues)
+                (output/"voice-captions.json").write_text(json.dumps(relative),encoding="utf-8")
+        all_cues=combine_cues(all_cues,extra_cues)
+        (output/"video.srt").write_text("\n\n".join(
+            f"{i}\n{srt_timestamp(round(a*1000))} --> {srt_timestamp(round(b*1000))}\n{escape(line,quote=False)}"
+            for i,(a,b,line) in enumerate(all_cues,1))+"\n",encoding="utf-8")
         if caption_mode=="Burned in" and all_cues:
-            (output/"video.ass").write_text(captions_ass(all_cues,style,FORMATS[aspect]),encoding="utf-8")
+            (output/"video.ass").write_text(captions_ass(all_cues,style,size),encoding="utf-8")
             source_ref=video_ref if video_ref.startswith("[") else f"[{video_ref}]"
             filters.append(f"{source_ref}subtitles=video.ass[captioned]")
             video_ref="[captioned]"
@@ -446,9 +561,10 @@ def build(scenes,root,aspect="Vertical (9:16)",caption_mode="Burned in",music=No
         credits="\n\n".join(credit_entries)
         metadata=["-metadata",f"comment={credits}"] if credits else []
         if credits:
-            (output/"credits.txt").write_text("Visual credits\n\n"+credits+"\n",encoding="utf-8")
+            (output/"credits.txt").write_text(("Media credits" if music and music.credit else "Visual credits")
+                                              +"\n\n"+credits+"\n",encoding="utf-8")
         ff([*inputs,*filter_args,"-map",video_ref,"-map",audio_ref,*video_args,"-c:a","aac","-b:a","160k","-t",f"{duration:.6f}",
-            "-map_metadata","-1",*metadata,"-movflags","+faststart","video.mp4"],output,timeout=100)
+            "-map_metadata","-1",*metadata,"-movflags","+faststart","video.mp4"],output,timeout=300 if min(size) >= 1440 else 100)
         return output,duration
     except BaseException:
         shutil.rmtree(output)

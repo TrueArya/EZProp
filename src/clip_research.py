@@ -14,12 +14,78 @@ from urllib.error import URLError
 from urllib.parse import urlencode
 from urllib.request import Request, HTTPRedirectHandler, build_opener
 
-EXTRA_PLATFORMS = ("Instagram Reels", "Facebook Reels", "Twitch Clips", "Rumble")
+EXTRA_PLATFORMS = ("Instagram Reels", "Facebook Reels", "Twitch Clips", "Kick Clips", "Rumble")
 IMPORT_NAME = "authorized-clip-observations.json"
 IMPORT_LIMIT = 256_000
-TARGET = 100
+TARGET = 200
 WINDOW = 12 * 60 * 60
-RETRY = 2 * 60 * 60
+SLOT_SECONDS = 2 * 60 * 60
+
+
+def research_slot(now):
+    """Six common UTC research slots per 12 hours: 33, 33, 34, 33, 33, 34."""
+    slot = int(now) // SLOT_SECONDS
+    phase = slot % (WINDOW // SLOT_SECONDS)
+    budget = TARGET * (phase + 1) // 6 - TARGET * phase // 6
+    return slot, budget, (slot + 1) * SLOT_SECONDS
+RESET_POLL_SECONDS = 5
+
+
+def _reset_path(path):
+    return path.with_name("research-quota-reset.json")
+
+
+def quota_reset_state(path):
+    from picker_learning import read_json_local
+    prefs = read_json_local(_reset_path(path), 4096)
+    if not isinstance(prefs, dict):
+        return 0, 0
+    requested, claimed = prefs.get("requested"), prefs.get("claimed")
+    if type(requested) is not int or type(claimed) is not int or not 0 <= claimed <= requested:
+        return 0, 0
+    return requested, claimed
+
+
+def request_quota_reset(path, now):
+    from filelock import FileLock, Timeout
+    from pipeline import write_json
+    target = _reset_path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with FileLock(str(target)+".lock", timeout=2):
+            requested, claimed = quota_reset_state(path)
+            if requested and now < requested + SLOT_SECONDS:
+                return False
+            # Last batch may have started this same second; don't count it in the new allowance.
+            write_json(target, {"requested": int(now)+1, "claimed": claimed})
+            return True
+    except Timeout as exc:
+        raise OSError("The researcher is busy; try again.") from exc
+
+
+def claim_quota_reset(path, now):
+    from filelock import FileLock, Timeout
+    from pipeline import write_json
+    requested, claimed = quota_reset_state(path)
+    if not claimed < requested <= now < requested + WINDOW:
+        return False
+    target = _reset_path(path)
+    try:
+        with FileLock(str(target)+".lock", timeout=2):
+            requested, claimed = quota_reset_state(path)
+            if not claimed < requested <= now < requested + WINDOW:
+                return False
+            write_json(target, {"requested": requested, "claimed": requested})
+            return True
+    except Timeout:
+        return False
+
+
+def active_quota_reset(path, now):
+    requested, _ = quota_reset_state(path)
+    return requested if requested and requested <= now < requested + WINDOW else None
+
+
 YT_EXTRA = ("Reuters", "CBSNews", "NBCNews", "NPR", "CNBC", "veritasium", "FirstWeFeast",
             "TODAY", "AssociatedPress", "PBSNewsHour", "NatGeo", "hubermanlab", "MOVIECLIPS",
             "FocusFeatures", "UniversalPictures", "WIRED", "SkyNews", "Vox", "TEDEd")
@@ -102,7 +168,7 @@ def dailymotion(now):
         buckets.setdefault(item["channel"], []).append(item)
     from itertools import zip_longest
     return [item for batch in zip_longest(*(v[:12] for v in buckets.values()))
-            for item in batch if item][:40]
+            for item in batch if item][:60]
 
 
 def peertube(now):
@@ -132,7 +198,7 @@ def peertube(now):
                                     row.get("likes"), now, dislikes=row.get("dislikes"))
             if record:
                 samples.append(record)
-    return samples[:36]
+    return samples[:50]
 
 
 def twitch_config():
@@ -200,6 +266,8 @@ def parse_observations(raw, now):
             if None in row or any(value is None for value in row.values()):
                 raise ValueError(f"Observation row {ix + 2} has the wrong number of columns.")
             platform, ident, publisher = (row[key].strip() for key in ("platform", "id", "publisher"))
+            if platform.casefold() == "kick":
+                platform = "Kick Clips"
             if platform not in EXTRA_PLATFORMS or not re.fullmatch(r"[A-Za-z0-9_-]{3,64}", ident):
                 raise ValueError(f"Observation row {ix + 2} has an unsupported platform or post ID.")
             if not re.fullmatch(r"[\w. -]{1,80}", publisher):
@@ -263,7 +331,7 @@ def report(state, now):
             "metrics": metrics}
 
 
-def quota_cycle(path, stop, now, sources=None, youtube=None):
+def quota_cycle(path, stop, now, sources=None, youtube=None, *, batch_limit=None, reset_at=None, extra=False):
     from pipeline import write_json
     from social_suggestions import CHANNELS, read_cache, recent_posts, scrape_public_shorts
     state = read_cache(path)
@@ -273,14 +341,24 @@ def quota_cycle(path, stop, now, sources=None, youtube=None):
     for key in tuple(history):
         if key.startswith("YouTube:") and key.split(":",1)[1] in history:
             history.pop(key.split(":",1)[1])
+    fresh_ids.intersection_update(history)
     channels = tuple(dict.fromkeys((*CHANNELS, *YT_EXTRA)))
     start = state["next_group"] % len(channels)
     next_group = start
-    use_youtube = not any(history[k].get("platform") == "YouTube Shorts" for k in fresh_ids if k in history)
+    initial = len(fresh_ids)
+    used = initial if reset_at is None else sum(history[key]["observed_at"] >= reset_at for key in fresh_ids)
+    remaining = max(0, TARGET - used)
+    ceiling = initial + min(remaining, batch_limit if batch_limit is not None else TARGET)
+    if initial >= ceiling or stop.is_set():
+        return initial
+    alternate = batch_limit is not None and research_slot(now)[0] % 2 != 0
+    # Leave some room for Shorts in both paced and full quota modes.
+    reserve = min(10, max(0, ceiling - initial) // 3) if batch_limit is not None else (
+        24 if not any(history[k].get("platform") == "YouTube Shorts" for k in fresh_ids if k in history) else 0)
     def record(rows, limit=TARGET):
         added = 0
         for item in rows:
-            if added >= limit or len(fresh_ids) >= TARGET:
+            if added >= limit or len(fresh_ids) >= ceiling:
                 break
             key = item["id"]
             if key in cycle_ids or key in fresh_ids:
@@ -303,7 +381,8 @@ def quota_cycle(path, stop, now, sources=None, youtube=None):
         # Old posts remain useful for the established hashtag suggestions but never count as new work.
         posts = sorted(history.values(), key=lambda p: (p.get("observed_at",0), p["published"]),
                        reverse=True)[:700]
-        write_json(path, {"posts":posts,"checked":now,"next_group":next_group,"quota_version":1})
+        write_json(path, {"posts": posts, "checked": state["checked"] if extra else now,
+                          "next_group": next_group, "quota_version": 2 if batch_limit is not None else 1})
         try:
             from research_library import archive_posts, enabled
             if enabled():
@@ -315,7 +394,7 @@ def quota_cycle(path, stop, now, sources=None, youtube=None):
     def yt(channel):
         fn = youtube or scrape_public_shorts
         if youtube is None:
-            rows = fn(channel,stop,now,limit=6,allowed=channels)
+            rows = fn(channel,stop,now,limit=8,allowed=channels)
         else:
             rows = fn(channel,stop,now)
         return [{**row,"id":"YouTube:"+row["id"],"platform":"YouTube Shorts"} for row in rows]
@@ -325,20 +404,31 @@ def quota_cycle(path, stop, now, sources=None, youtube=None):
         # Give the opt-in source a small share without crowding out the default feeds.
         twitch_job = pool.submit(twitch, now) if sources is None and twitch_config() else None
         if twitch_job:
-            record(twitch_job.result(), limit=min(20, max(0, TARGET - 24 - len(fresh_ids))))
+            record(twitch_job.result(), limit=min(4 if batch_limit is not None else 20, max(0, ceiling - reserve - len(fresh_ids))))
         # Save intermediate passes so progress is visible while the longer YouTube lookup runs.
-        for job in public:
+        for job in (reversed(public) if alternate else public):
             if stop.is_set():
                 return len(fresh_ids)
             # Leave room for at least some Shorts even where the open platforms are very active.
-            record(job.result(), limit=max(0,(TARGET-24 if use_youtube else TARGET)-len(fresh_ids)))
+            record(job.result(), limit=max(0,ceiling-reserve-len(fresh_ids)))
         save()
-        for offset in range(0,len(channels),4):
-            if stop.is_set() or len(fresh_ids) >= TARGET:
+        channel_budget = len(channels) if batch_limit is None else min(8, len(channels))
+        for offset in range(0,channel_budget,4):
+            if stop.is_set() or len(fresh_ids) >= ceiling:
                 break
-            group = [channels[(start+i)%len(channels)] for i in range(offset, min(len(channels),offset+4))]
+            group = [channels[(start+i)%len(channels)] for i in range(offset, min(channel_budget,offset+4))]
             for rows in pool.map(yt,group):
                 record(rows)
             next_group = (start+offset+len(group))%len(channels)
             save()
+        if batch_limit is not None and len(fresh_ids) < ceiling and not stop.is_set():
+            for job in (reversed(public) if alternate else public):
+                record(job.result())
+            save()
+    if batch_limit is not None and not stop.is_set():
+        try:
+            from research_library import submit_new_observations
+            submit_new_observations((history[key] for key in cycle_ids), now)
+        except (OSError, ValueError, sqlite3.Error):
+            logging.warning("Public research was collected, but auto-share could not send the batch.")
     return len(fresh_ids)

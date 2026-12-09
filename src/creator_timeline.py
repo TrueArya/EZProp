@@ -10,12 +10,18 @@ _timeline = components.declare_component(
 )
 
 
-def track_data(rows, specs, timings, *, captions, music, music_start, music_end, credits_seconds=0, imports=None):
+def track_data(rows, specs, timings, *, captions, music, music_start, music_end, credits_seconds=0,
+               imports=None, track_labels=None):
     """Use measured frame and cue timings whenever the scene's words and hold match."""
     tracks = []
     offset = 0.0
     exact = True
-    for key, (title, words, media, _fit, _start, _end, transition, hold) in zip(rows, specs):
+    for key, spec in zip(rows, specs):
+        title,words,media,_fit,_start,_end,transition,*rest=spec
+        hold=rest[0]
+        outgoing=specs[len(tracks)-1][8] if tracks and len(specs[len(tracks)-1])>8 else None
+        if outgoing and outgoing!="Use next scene's transition":
+            transition=outgoing
         signature = (words, hold)
         saved = timings.get(key)
         if saved and saved[0] == signature:
@@ -37,10 +43,43 @@ def track_data(rows, specs, timings, *, captions, music, music_start, music_end,
         # Keep a late track visible at the right edge so it can be dragged back in.
         left=min(start,max(0,offset-.04))
         end=max(left+.04,min(offset,start+length if length is not None else offset))
-        imported.append({"track":name,"offset":start,"start":left,"end":end,
+        imported.append({"track":name,"label":(track_labels or {}).get(name),
+                         "offset":start,"start":left,"end":end,
                          "estimated":length is None,"outside":start>=offset})
     return {"imports":imported,"story_duration":offset,"scenes": tracks, "duration": offset + credits_seconds, "credits": [offset,offset + credits_seconds] if credits_seconds else [], "exact": exact,
             "captions": captions != "Off", "music": bed if bed and bed[1] > bed[0] else []}
+
+
+def split_spec(spec, span, seconds, cues=(), *, video_duration=None):
+    """Split storyboard settings and keep generated narration attached to a scene."""
+    from creator_editing import EXIT_TRANSITIONS
+
+    title, words, media, fit, trim_in, trim_out, entrance, _hold, exit_effect = spec
+    cut = round(seconds * 24) / 24
+    if not .5 <= cut <= span - .5 or max(cut, span - cut) > 30:
+        raise ValueError("Leave at least half a second on both sides of the split.")
+    parts = words.split()
+    count = 0
+    if parts:
+        if cues:
+            count = sum(sum(1 for i in range(len(cue_words))
+                            if left + (right - left) * (i + .5) / len(cue_words) < cut)
+                        for left, right, line in cues if (cue_words := line.split()))
+        else:
+            count = round(len(parts) * cut / span)
+    left_out, right_in = trim_out, trim_in
+    if video_duration is not None:
+        end = min(trim_out or video_duration, video_duration)
+        if end <= trim_in:
+            raise ValueError("The scene's clip starts beyond its video. Adjust Clip in first.")
+        left_out = min(end, trim_in + cut)
+        # When the existing scene is holding a short clip's final frame, the new
+        # scene starts just before that frame rather than seeking beyond the file.
+        right_in = min(left_out, max(trim_in, end - min(.1, (end - trim_in) / 2)))
+    return (
+        (title, " ".join(parts[:count]), media, fit, trim_in, left_out, entrance, cut, EXIT_TRANSITIONS[0]),
+        (title, " ".join(parts[count:]), media, fit, right_in, trim_out, "Cut", round(span - cut, 6), exit_effect),
+    )
 
 
 def preview_timings(folder, rows, specs):
@@ -48,7 +87,7 @@ def preview_timings(folder, rows, specs):
     if not path.is_file():
         return {}  # Older fixtures or previews without measured timing.
     values = json.loads(path.read_text(encoding="utf-8"))
-    return {key: ((spec[1], spec[-1]), item["seconds"], item["cues"])
+    return {key: ((spec[1], spec[7]), item["seconds"], item["cues"])
             for key, spec, item in zip(rows, specs, values)}
 
 
@@ -81,9 +120,10 @@ def clear_history():
         st.session_state.pop(key, None)
 
 
-def show_timeline(rows, tracks, *, generation, preview):
+def show_timeline(rows, tracks, *, generation, preview, snap=False, can_split=False):
     state = st.session_state
-    result = _timeline(**tracks, preview=preview, selected=state.get("create-selected", rows[0]),
+    result = _timeline(**tracks, preview=preview, snap=snap, can_split=can_split,
+                       selected=state.get("create-selected", rows[0]),
                        playhead=min(state.get("create-playhead", 0.), tracks["duration"]),
                        key=f"creator-timeline-{generation}", default=None)
     if not isinstance(result, dict):
@@ -92,6 +132,16 @@ def show_timeline(rows, tracks, *, generation, preview):
     if not isinstance(nonce, str) or not nonce or len(nonce) > 80 or nonce == state.get("create-timeline-event"):
         return
     state["create-timeline-event"] = nonce
+    if result.get("type") == "split" and can_split:
+        seconds = result.get("seconds")
+        if type(seconds) in (int, float) and math.isfinite(seconds):
+            for scene in tracks["scenes"]:
+                if scene["start"] + .5 <= seconds <= scene["end"] - .5:
+                    state["create-split-request"] = (scene["id"], scene["end"] - scene["start"],
+                                                     seconds - scene["start"],
+                                                     scene["cues"] if tracks["exact"] else ())
+                    state["create-playhead"] = seconds
+                    st.rerun()
     if result.get("type") == "move-track":
         track,seconds=result.get("track"),result.get("seconds")
         allowed={entry["track"] for entry in tracks["imports"]}

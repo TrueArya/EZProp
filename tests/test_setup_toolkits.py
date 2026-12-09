@@ -48,16 +48,28 @@ class ToolkitsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             app = Path(folder)
             with patch.object(setup,"ROOT",app), patch.object(setup,"SHARED",app/"toolkits"):
-                self.assertEqual(setup.default_ranker(),"ollama")
+                self.assertEqual(setup.default_ranker(),"basic")
                 (app/".ezprop-portable").touch()
                 self.assertEqual(setup.default_ranker(),"basic")
-                setup.choose_ranker("ollama")
+                (app/"toolkits").mkdir()
+                legacy=app/"toolkits"/"ranking-mode"
+                legacy.write_text("ollama")
                 self.assertEqual(setup.default_ranker(),"ollama")
+                self.assertEqual(legacy.read_text(),"ollama")
 
-    def test_optional_download_requires_approval(self):
-        with patch("builtins.input", side_effect=["1","n"]), patch.object(setup,"nvidia") as download:
-            setup.extras()
-            download.assert_not_called()
+    def test_legacy_extras_argument_does_not_install_or_prompt(self):
+        with patch.object(setup.sys,"argv",["setup_toolkits.py","--extras"]), patch("builtins.input") as prompt, patch.object(setup,"run") as run:
+            self.assertEqual(setup.main(),2)
+            prompt.assert_not_called()
+            run.assert_not_called()
+
+    def test_beta_configuration_starts_with_basic_ranking(self):
+        root=Path(__file__).resolve().parents[1]
+        self.assertIn("RANKING_PROVIDER=basic",(root/".env.example").read_text(encoding="utf-8").splitlines())
+        self.assertEqual(set(setup.TOOL_VERSIONS),{"runtime","ffmpeg"})
+        with patch.dict(os.environ,clear=True):
+            self.assertEqual(pipeline.ranking_provider(),"basic")
+        self.assertFalse((root/"EZProp Optional Tools.cmd").exists())
 
 if __name__ == "__main__":
     unittest.main()

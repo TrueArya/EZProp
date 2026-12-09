@@ -15,6 +15,7 @@ from pipeline import ClipSettings, ExportSettings, import_source, process, proje
 from publishing import save_destinations
 from workspace import LOCAL_OWNER, PROJECT_ID, database, project_root, storage
 from youtube import import_video_link
+from update_control import protect_work
 
 
 JOB_STATUS = """
@@ -50,6 +51,7 @@ def check_queue_admission(db, owner, project):
     return None
 
 
+@protect_work
 def enqueue(owner, kind, label, payload, *, project=None, upload=None):
     job_id = secrets.token_hex(16)
     staged = upload_path(job_id)
@@ -151,7 +153,13 @@ def trash_source(owner, project_id):
         trash.mkdir(exist_ok=True, mode=0o700)
         if trash.resolve() != trash:
             raise ValueError("The trash folder is unavailable.")
-        project.rename(trash / f"{project_id}-{secrets.token_hex(8)}")
+        from trash_retention import MARKER
+        moved = trash / f"{project_id}-{secrets.token_hex(8)}"
+        project.rename(moved)
+        try:
+            write_json(moved / MARKER, time.time())
+        except OSError:
+            logging.warning("Trashed video was moved, but its retention clock could not be saved.")
 
 
 
@@ -192,8 +200,14 @@ def restore_source(owner, name):
             raise ValueError("This source is already saved or has an active job.")
         root.mkdir(parents=True, exist_ok=True, mode=0o700)
         source.rename(target)
+        from trash_retention import MARKER
+        try:
+            (target / MARKER).unlink(missing_ok=True)
+        except OSError:
+            logging.warning("Could not clear the old retention clock.")
 
 
+@protect_work
 def retry_job(owner, job_id):
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
@@ -327,6 +341,8 @@ def run_job(job):
 def worker(stop):
     storage().mkdir(parents=True, exist_ok=True, mode=0o700)
     lock = FileLock(str(storage() / "worker.lock"))
+    from trash_retention import sweep
+    next_sweep = 0
     while not stop.is_set():
         try:
             with lock.acquire(timeout=1):
@@ -334,6 +350,12 @@ def worker(stop):
                     db.execute("UPDATE jobs SET state = 'queued', message = 'Recovering interrupted job' "
                                "WHERE state = 'running'")
                 while not stop.is_set():
+                    if time.monotonic() >= next_sweep:
+                        next_sweep = time.monotonic() + 60
+                        try:
+                            sweep()
+                        except Exception:
+                            logging.exception("Trash cleanup was skipped.")
                     job = claim_job()
                     if job is None:
                         stop.wait(1)

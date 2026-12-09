@@ -4,9 +4,10 @@ import shutil
 import tempfile
 from pathlib import Path
 from unittest import TestCase
+from unittest.mock import patch
 
-from creator_timeline import preview_timings, track_data, valid_order
-from video_creator import Scene, Media, build, ff
+from creator_timeline import preview_timings, split_spec, track_data, valid_order
+from video_creator import AudioTrack, Scene, Media, build, ff, visual_duration
 
 
 class CreatorTimelineTest(TestCase):
@@ -55,3 +56,73 @@ class CreatorTimelineTest(TestCase):
             self.assertLess(max(map(abs,samples[2400:12000])),10)
             self.assertGreater(max(map(abs,samples[24000:28000])),500)
             self.assertLess(max(map(abs,samples[48000:60000])),10)
+
+
+    def test_scene_split_preserves_visual_trims_and_outer_transitions(self):
+        from creator_editing import EXIT_TRANSITIONS
+        media = Media("visual.mp4", b"sample")
+        spec = ("Title", "One two three four", media, "Fit inside", 1, 4, "Cut", 4., "Slide left")
+        a, b = split_spec(spec, 4, 1.5, [(0., 1., "One two"), (2., 3., "three four")], video_duration=5)
+        self.assertEqual((a[1], a[4:]), ("One two", (1, 2.5, "Cut", 1.5, EXIT_TRANSITIONS[0])))
+        self.assertEqual((b[1], b[4:]), ("three four", (2.5, 4, "Cut", 2.5, "Slide left")))
+        self.assertIs(b[2], media)
+        _, tail = split_spec(spec, 4, 2.5, video_duration=2)
+        self.assertLess(tail[4], 2)
+        with self.assertRaisesRegex(ValueError, "half a second"):
+            split_spec(spec, 4, .1)
+
+    def test_create_page_accepts_component_split_and_more_audio_controls(self):
+        from streamlit.testing.v1 import AppTest
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
+            "EZPROP_LOCAL": "1", "EZPROP_SERVER": "1", "EZPROP_STORAGE": tmp, "EZPROP_SHORTS_RESEARCH": "0",
+        }), patch("workspace.DATA", Path(tmp) / "projects"), patch("creator_timeline._timeline") as component:
+            component.return_value = None
+            app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "src" / "app.py"))
+            app.session_state["page"] = "Create video"
+            app.run()
+            self.assertTrue(app.checkbox(key="create-snap").value)
+            self.assertTrue(component.call_args.kwargs["snap"])
+            first = app.session_state["create-scenes"][0]
+            app.number_input(key=f"create-hold-{first}").set_value(2.0).run()
+            component.return_value = {"type": "split", "id": "test-split", "seconds": 1.25}
+            app.run()
+            self.assertFalse(app.exception)
+            left, right, _ = app.session_state["create-scenes"]
+            self.assertEqual(left, first)
+            self.assertEqual(app.number_input(key=f"create-hold-{left}").value, 1.25)
+            self.assertEqual(app.number_input(key=f"create-hold-{right}").value, .75)
+            component.return_value = None
+            app.button(key="create-audio-add").click().run()
+            app.button(key="create-audio-add").click().run()
+            self.assertTrue(app.button(key="create-audio-add").disabled)
+            self.assertTrue(app.number_input(key="create-audio-1-start"))
+            self.assertTrue(app.number_input(key="create-audio-2-end"))
+            self.assertFalse(app.exception)
+
+    def test_video_probe_and_all_audio_lanes_survive_real_export(self):
+        if not all(shutil.which(os.getenv(name.upper(),name)) for name in ("ffprobe", "ffmpeg")):
+            self.skipTest("FFmpeg and FFprobe required")
+        from array import array
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ff(["-f", "lavfi", "-i", "color=red:size=64x64:rate=24:duration=2", "source.mp4"], root)
+            media = Media("source.mp4", (root / "source.mp4").read_bytes())
+            self.assertAlmostEqual(visual_duration(media), 2)
+            ff(["-f", "lavfi", "-i", "sine=frequency=380:duration=1", "tone.wav"], root)
+            wav = Media("tone.wav", (root / "tone.wav").read_bytes())
+            out, duration = build([Scene("One", "", media, hold=3.5)], root, caption_mode="Off",
+                                  music=wav, music_level=.25, music_end=.5,
+                                  audio_tracks=[AudioTrack(wav, .25, 1, 1.5),
+                                                AudioTrack(wav, .25, 2, 2.5)],
+                                  imported_voice=wav, voice_start=3)
+            self.assertEqual(duration, 3.5)
+            self.assertEqual(json.loads((out / "audio-durations.json").read_text()), [1, 1, 1])
+            raw = ff(["-i", out / "video.mp4", "-map", "0:a", "-ar", "24000", "-ac", "1",
+                      "-f", "s16le", "pipe:1"], root)
+            samples = array("h", raw)
+            def peak(t):
+                return max(map(abs, samples[int(t*24000):int((t+.1)*24000)]))
+            for t in (.15, 1.15, 2.15, 3.15):
+                self.assertGreater(peak(t), 500)
+            for t in (.7, 1.7, 2.7):
+                self.assertLess(peak(t), 15)

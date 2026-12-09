@@ -13,7 +13,6 @@ from filelock import FileLock, Timeout
 
 CHANNELS = ("BBCNews", "SkyNews", "Vox", "NASA", "CBCNews", "WIRED",
             "ChrisWillx", "ColinandSamir", "TEDEd")
-REFRESH_SECONDS = 12 * 60 * 60
 LOOKBACK_SECONDS = 14 * 24 * 60 * 60
 CACHE_NAME = "shorts-trends.json"
 TAG = re.compile(r"(?<![\w#])#([^\W_][\w]{1,39})", re.UNICODE)
@@ -167,40 +166,47 @@ def research_cycle(path, stop, now, collect=scrape_public_shorts):
 
 
 def research_worker(stop):
-    if stop.wait(2):
-        return
+    from clip_research import (RESET_POLL_SECONDS, SLOT_SECONDS, active_quota_reset, claim_quota_reset,
+                               quota_cycle, research_slot)
+    from pipeline import write_json
+    from research_library import archive_posts, enabled
+    from clip_study import watch_research_batch
+
     path = cache_path()
     try:
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         with FileLock(str(path.with_suffix(".lock"))).acquire(timeout=0):
             while not stop.is_set():
-                now = time.time()
-                from clip_research import RETRY, TARGET, coverage, quota_cycle, usable_twitch
+                now = int(time.time())
+                slot, budget, next_check = research_slot(now)
                 state = read_cache(path)
-                from research_library import archive_posts, enabled
                 if enabled() and not path.with_name("public-research.sqlite3").exists():
                     try:
                         archive_posts(state["posts"], now, path=path.with_name("public-research.sqlite3"))
                     except (OSError, sqlite3.Error):
                         logging.warning("Could not initialize the public clip research archive.")
-                current = coverage(state, now)
-                current = [p for p in current if usable_twitch(p, now)]
-                if state.get("quota_version") == 1 and len(current) >= TARGET:
-                    expires = min(p["observed_at"] for p in current) + REFRESH_SECONDS
-                    stop.wait(max(5, expires - now))
-                    continue
-                last_check = state.get("checked", 0)
-                if state.get("quota_version") == 1 and 0 <= now - last_check < RETRY:
-                    stop.wait(RETRY - (now - last_check))
-                    continue
-                try:
-                    count = quota_cycle(path, stop, int(now))
-                except Exception:
-                    logging.exception("Public clip research could not refresh")
-                    stop.wait(60 * 60)
-                else:
-                    if count < TARGET:
-                        stop.wait(RETRY)
+                # Persist the attempt before any network work. A reopen in this UTC slot
+                # does not retry it; missed slots are never backfilled.
+                due = state.get("quota_version") != 2 or state["checked"] // SLOT_SECONDS != slot
+                reset = claim_quota_reset(path, now) if active() else False
+                if due or reset:
+                    try:
+                        if due:
+                            write_json(path, {**state, "quota_version": 2, "checked": now})
+                        options = {}
+                        if (since := active_quota_reset(path, now)) is not None:
+                            options["reset_at"] = since
+                        if reset and not due:
+                            options["extra"] = True
+                        quota_cycle(path, stop, now, batch_limit=budget, **options)
+                    except Exception:
+                        logging.exception("Public clip research could not refresh")
+                    if not stop.is_set() and active():
+                        try:
+                            watch_research_batch(stop, slot)
+                        except (OSError, ValueError, sqlite3.Error):
+                            logging.warning("Background clip study could not refresh.")
+                stop.wait(max(1, min(RESET_POLL_SECONDS, next_check - time.time())))
     except Timeout:
         return
     except OSError:

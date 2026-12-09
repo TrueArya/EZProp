@@ -114,7 +114,7 @@ class YouTubeInputTest(unittest.TestCase):
             self.assertEqual(import_video_link(direct_url, projects=projects), project)
             self.assertEqual(downloaded, [youtube_url, youtube_url, direct_url])
             self.assertEqual(read_json(metadata_path), {
-                "name": "Imported recording.mp4", "duration": 20, "display_name": "Saved name",
+                "name": "Imported recording.mp4", "duration": 20, "display_name": "Saved name", "has_audio": True,
                 "url": direct_url, "link_host": "example.com",
             })
 
@@ -130,7 +130,7 @@ class YouTubeInputTest(unittest.TestCase):
             self.assertEqual(read_json(metadata_path)["url"], direct_url)
             import_source(io.BytesIO(recording), "upload.mp4", manual_url, projects=projects)
             self.assertEqual(read_json(metadata_path), {
-                "name": "Imported recording.mp4", "duration": 20, "display_name": "Saved name",
+                "name": "Imported recording.mp4", "duration": 20, "display_name": "Saved name", "has_audio": True,
                 "url": manual_url,
             })
             self.assertEqual(probe.call_count, 2)

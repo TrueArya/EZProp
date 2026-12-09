@@ -16,6 +16,8 @@ from urllib.parse import urlsplit
 from urllib.request import build_opener, HTTPRedirectHandler
 from zipfile import BadZipFile, ZipFile
 
+import launch_ezprop as launcher
+
 ROOT = Path(__file__).resolve().parents[1]
 BASE = "https://github.com/TrueArya/EZProp/releases/"
 MAX_ZIP = 48 * 1024 * 1024
@@ -258,7 +260,8 @@ def app_port_available():
         with socket.socket() as listener:
             if hasattr(socket,"SO_EXCLUSIVEADDRUSE"):
                 listener.setsockopt(socket.SOL_SOCKET,socket.SO_EXCLUSIVEADDRUSE,1)
-            listener.bind(("127.0.0.1",5000))
+            port = launcher.port_number(os.environ.get("EZPROP_LAUNCH_PORT")) or launcher.PORT
+            listener.bind(("127.0.0.1", port))
         return True
     except OSError:
         return False
@@ -290,7 +293,16 @@ def launch():
 
 
 def main():
-    if (os.name!="nt" or (ROOT/".git").exists() or sys.argv[1:] or not app_port_available()):
+    if os.name != "nt" or "--check" in sys.argv[1:]:
+        return launch()
+    if existing := launcher.running_port():
+        return launcher.open_browser(existing)
+    requested = launcher.port_number(os.environ.pop("EZPROP_RESTART_PORT", ""))
+    port = launcher.select_port(fixed=requested)
+    if port is None:
+        return launcher.report_busy()
+    os.environ["EZPROP_LAUNCH_PORT"] = str(port)
+    if (ROOT / ".git").exists() or sys.argv[1:] or not app_port_available():
         return launch()
     work=ROOT/"data"/"startup-updates"
     if not (ROOT/KEY).is_file() and not (work/"pending.json").is_file():
@@ -301,20 +313,27 @@ def main():
     try:
         work.mkdir(parents=True,exist_ok=True)
         with lock(work/"startup.lock"):
-            restore(ROOT,work)
-            try:
-                changed=check_updates(ROOT,work)
-            except HTTPError as exc:
-                if exc.code!=404: print("Could not check EZProp updates. Starting the installed copy.")
-                changed=None
-            except (OSError,ValueError,BadZipFile,subprocess.SubprocessError):
-                print("Could not verify or install the EZProp update. Starting the installed copy.")
-                changed=None
+            # Recheck after waiting for the installation lock: never update a live copy.
+            if existing := launcher.running_port():
+                return launcher.open_browser(existing)
+            if not app_port_available():
+                return launcher.report_busy()
+            with lock(launcher.instance_lock_path()):
+                restore(ROOT,work)
+                try:
+                    changed=check_updates(ROOT,work)
+                except HTTPError as exc:
+                    if exc.code!=404: print("Could not check EZProp updates. Starting the installed copy.")
+                    changed=None
+                except (OSError,ValueError,BadZipFile,subprocess.SubprocessError):
+                    print("Could not verify or install the EZProp update. Starting the installed copy.")
+                    changed=None
             result=launch()
             if not changed:
                 return result
             if result!=0 and app_port_available():
-                restore(ROOT,work)
+                with lock(launcher.instance_lock_path()):
+                    restore(ROOT,work)
                 print("The update could not start. Restored the previous EZProp build.")
                 return launch()
             atomic(work/"state.json",json.dumps(changed[0]).encode("ascii"))
@@ -322,9 +341,8 @@ def main():
             print(f"Updated EZProp to {changed[1]}; retired {changed[2]} obsolete app files.")
             return result
     except StartupBusy:
-        print("error: ezprop already open")
-        print("Error code: 2")
-        return 2
+        print("EZProp is already starting. Try again in a moment.")
+        return launcher.ALREADY_OPEN
     except (OSError,ValueError):
         # If a rollback remains pending, fail closed rather than launch a partially replaced build.
         if (work/"pending.json").exists():

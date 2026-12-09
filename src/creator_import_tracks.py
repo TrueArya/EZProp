@@ -58,3 +58,20 @@ def combine_cues(generated, imported):
             else:
                 output.append((start,end,line))
     return output
+
+
+def caption_words(words):
+    """Break timed words into readable captions without altering their anchors."""
+    cues=[]
+    group=[]
+    for left,right,word in words:
+        if not word or not 0 <= left < right:
+            continue
+        if group and (left-group[-1][1] > .55 or right-group[0][0] > 3.2 or
+                      len(" ".join(w[2] for w in group))+len(word)>48):
+            cues.append((group[0][0],group[-1][1]," ".join(w[2] for w in group)))
+            group=[]
+        group.append((left,right,word))
+    if group:
+        cues.append((group[0][0],group[-1][1]," ".join(w[2] for w in group)))
+    return cues

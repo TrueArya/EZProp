@@ -20,7 +20,9 @@ def visual_credits(scenes):
             changes.add("excerpted and source audio omitted")
             if scene.trim_start or scene.trim_end:
                 changes.add("trim points applied")
-        if (i and scene.transition != "Cut") or (i+1 < len(scenes) and scenes[i+1].transition != "Cut"):
+        if (i and scene.transition != "Cut") or (i+1 < len(scenes) and scenes[i+1].transition != "Cut") or (
+                scene.exit_transition not in ("Cut", "Use next scene's transition")) or (
+                i and scenes[i-1].exit_transition not in ("Cut", "Use next scene's transition")):
             changes.add("transition added")
     return [f"{entry}\nChanges in this video: {', '.join(sorted(changes))}."
             for entry,changes in entries.items()]
@@ -39,7 +41,7 @@ def card_image(entry, size, number, total):
     body = ImageFont.load_default(size=round(min(size)*.037))
     small = ImageFont.load_default(size=round(min(size)*.028))
     draw.rectangle((margin, margin, margin+min(w//6,130), margin+5), fill=(255,185,108))
-    draw.text((margin,margin+28),f"Visual credits  {number}/{total}",font=heading,fill=(255,244,231))
+    draw.text((margin,margin+28),f"Media credits  {number}/{total}",font=heading,fill=(255,244,231))
     y=margin+97
     def wrap(text):
         line=""

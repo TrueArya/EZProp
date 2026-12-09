@@ -1,22 +1,51 @@
 """Operator controls for the local and shared public research libraries."""
+from datetime import datetime, timezone
+import os
+import sqlite3
+import time
+from pathlib import Path
+
 import streamlit as st
 
-from research_library import (MAX_BYTES, PLATFORMS, encode, enabled, load_bundle, local_rows,
-                              merge_rows, pack_path, read_bundle, shared_rows, starter_hint, summary,
-                              write_bundle)
+from clip_research import report, research_slot
+from social_suggestions import active, local_cache
+from picker_learning import read_json_local
+
+from research_library import (MAX_SHARED_BYTES, PLATFORMS, contribution_folder, encode, enabled,
+                              load_bundle, local_rows, merge_rows, pack_path, read_bundle,
+                              read_shared_enabled, save_contribution, shared_library, starter_hint,
+                              summary, write_bundle)
 
 
 def library_panel(projects, open_settings):
     st.subheader("Research library", anchor=False)
-    if not enabled(projects):
-        st.info("Research library is off. Turn it on in Settings → General to collect public observations and use trusted bundles.")
+    _research_progress()
+    reading, contributing = read_shared_enabled(projects), enabled(projects)
+    if not reading or not contributing:
         st.button("Open general settings", key="research-library-settings", on_click=open_settings)
-        return
-    st.caption("Public clip patterns are collected over time. Your projects, searches, reviews, and imported CSVs stay out.")
-    local, shared = local_rows(), shared_rows()
-    a, b = st.columns(2)
+    if not reading:
+        st.info("Reading shared research is off. Turn it on in Settings → General to use trusted bundles.")
+    st.caption("Both summaries below are read-only. The full shared folder and incoming submissions stay private. "
+               "Your projects, searches, reviews, and imported CSVs stay out.")
+    with st.expander("How shared approval works"):
+        st.write("If the curator has enabled scheduled approval, eligible opted-in submissions wait at least "
+                 "48 hours after receipt and are checked at midnight UTC. Only the approved snapshot "
+                 "is available to authorized readers. No one can edit it here.")
+    local = local_rows() if contributing else ()
+    shared, connection = shared_library() if reading else ((), "off")
+    if connection == "connected":
+        st.caption("Cross-device research: connected to the approved read-only snapshot.")
+    elif connection == "unavailable":
+        st.info("The configured approved snapshot is not available. EZProp is showing local or imported data only.")
+    elif connection == "not configured":
+        st.caption("Cross-device research is not configured. You can still import a trusted research bundle.")
+    a, center, b = st.columns([2, 1, 2])
     a.metric("Public clips observed here", len(local))
+    with center:
+        share_open = share_controls(projects, contributing)
     b.metric("Clips in shared research", len(shared))
+    if share_open:
+        contribution_panel(projects)
     if hint := starter_hint(shared)[0]:
         st.caption(f"Starter reference: about {hint:g} seconds. Used only as a weak hint when there isn't enough local research.")
     elif shared:
@@ -30,35 +59,209 @@ def library_panel(projects, open_settings):
         else:
             st.info("No observations in this library yet.")
     else:
-        st.info("The archive fills while EZProp researches public clips. You can also import a trusted bundle.")
+        st.info("No observations available yet. Use a trusted shared bundle or opt in to collecting contributions.")
+    if reading:
+        published_benchmark()
+        import_bundle()
+    if not contributing:
+        st.caption("Contributions are off. Reading shared research does not share anything from this PC.")
+
+
+@st.fragment(run_every="60s")
+def _research_progress():
+    if not active():
+        st.caption("Background public research is off on this install.")
+        return
+    now = time.time()
+    state = local_cache()
+    progress = report(state, now)
+    st.caption("Research runs in the background every two hours while EZProp is open. It samples public stats "
+               "and studies up to 20 reusable Wikimedia Commons clips per batch. The video and audio measurements stay on this PC.")
+    from clip_research import SLOT_SECONDS, WINDOW, coverage, quota_reset_state, request_quota_reset
+    from social_suggestions import cache_path
+
+    path = cache_path()
+    requested, claimed = quota_reset_state(path)
+    since = requested if requested and now < requested + WINDOW else None
+    meter, action = st.columns([3, 1], vertical_alignment="center")
+    meter.metric("Public clips sampled on this PC in the last 12 hours", progress["total"])
+    if action.button("Reset quota", key="research-reset-quota",
+                     disabled=bool(requested and now < requested + SLOT_SECONDS),
+                     help="Keep past findings and start a fresh allowance. Queues one extra batch. Available once every two hours."):
+        try:
+            request_quota_reset(path, now)
+        except OSError:
+            st.error("Could not queue a reset. Try again shortly.")
+        else:
+            st.rerun()
+    if since:
+        used = sum(row["observed_at"] >= since for row in coverage(state, now))
+        st.caption(f"{used} / {progress['target']} used since reset. Earlier clips still count in the total above.")
+        if claimed < requested:
+            st.caption("Reset queued. The next batch starts as soon as the researcher is free.")
+    else:
+        st.caption(f"Normal research allowance: {progress['target']} clips per 12 hours.")
+    next_check = datetime.fromtimestamp(research_slot(now)[2], timezone.utc)
+    st.caption(f"Next UTC batch: {next_check:%d %b, %H:%M} UTC. Counts depend on available clips.")
+    if progress["platforms"]:
+        st.table([{"Platform": name, "Clips sampled": count}
+                  for name, count in sorted(progress["platforms"].items())])
+    from clip_study import batch_summary, history
+
+    try:
+        rows = history()
+    except (OSError, ValueError, sqlite3.Error):
+        rows = []
+    st.caption(f"Clips studied from video and audio on this PC: {len(rows)} (recent local history).")
+    for note in batch_summary(rows)[:2]:
+        st.caption(note)
+
+
+BENCHMARK_SOURCES = (
+    ("TikTok", "https://github.com/luminati-io/tiktok-posts-dataset-samples"),
+    ("Instagram Reels", "https://github.com/luminati-io/Instagram-Reels-dataset-samples"),
+    ("Facebook Reels", "https://github.com/luminati-io/Facebook-dataset-samples"),
+)
+
+
+def benchmark_rows():
+    """A separate, display-only aggregate reference, never a clip observation bundle."""
+    location = os.getenv("EZPROP_RESEARCH_LIBRARY_FILE", "").strip()
+    if not location or not Path(location).expanduser().is_absolute():
+        return ()
+    path = Path(location).expanduser().with_name("short-video-benchmark.json")
+    payload = read_json_local(path, 8192)
+    if not isinstance(payload, dict) or set(payload) != {"version", "platforms"}:
+        return ()
+    if type(payload["version"]) is not int or payload["version"] != 1:
+        return ()
+    rows = payload["platforms"]
+    if not isinstance(rows, list) or len(rows) != 3:
+        return ()
+    keys = {"platform", "clips", "median_seconds", "caption_words", "median_plays", "hashtags"}
+    for row, (platform, _) in zip(rows, BENCHMARK_SOURCES):
+        if not isinstance(row, dict) or set(row) != keys or row["platform"] != platform:
+            return ()
+        n = row["clips"]
+        if type(n) is not int or not 0 < n <= 10000:
+            return ()
+        for key, ceiling in (("median_seconds", 180), ("caption_words", 500),
+                             ("median_plays", 10**12), ("hashtags", n)):
+            value = row[key]
+            if value is None and key == "median_seconds":
+                continue
+            if type(value) not in (int, float) or not 0 <= value <= ceiling:
+                return ()
+    return tuple(rows)
+
+
+def published_benchmark():
+    if not (rows := benchmark_rows()):
+        return
+    with st.expander("Published short-video benchmark", expanded=True):
+        st.caption(f"{sum(row['clips'] for row in rows):,} clips from published samples. Reference only; "
+                   "this does not affect ranking or count as live observations.")
+        st.table([{"Platform": row["platform"], "Clips": row["clips"],
+                   "Median seconds": row["median_seconds"], "Median post-caption words": row["caption_words"],
+                   "Median plays or views": row["median_plays"], "With hashtags": row["hashtags"]}
+                  for row in rows])
+        st.caption("Facebook coverage is too small for a platform-wide conclusion; its records lack durations. "
+                   "Metadata cannot show subtitle timing, framing, pacing, or transitions.")
+        st.markdown("Sources: " + ", ".join(f"[{name}]({url})" for name, url in BENCHMARK_SOURCES))
+
+
+def import_bundle():
     with st.expander("Import a shared research bundle"):
         st.caption("Only import a bundle from a curator or source you trust. Imports merge by clip and keep the newer observation.")
         upload = st.file_uploader("Research bundle (JSON)", type=["json"], key="research-bundle-file")
-        if st.button("Merge into shared library", key="research-bundle-import", disabled=upload is None):
+        if st.button("Import on this PC", key="research-bundle-import", disabled=upload is None):
             try:
-                if upload.size > MAX_BYTES:
-                    raise ValueError("Use a research bundle under 4 MB.")
-                new = read_bundle(upload.getvalue())
+                if upload.size > MAX_SHARED_BYTES:
+                    raise ValueError("Use a research bundle under 12 MB.")
+                new = read_bundle(upload.getvalue(), snapshot=True)
                 if not new:
                     raise ValueError("This bundle has no current observations.")
                 target = pack_path()
                 # Only persist manually imported data; don't copy the managed feed into this file.
-                write_bundle(target,merge_rows(load_bundle(target),new))
+                write_bundle(target, merge_rows(load_bundle(target, snapshot=True), new, snapshot=True))
                 st.toast("Research bundle merged.")
                 st.rerun()
             except (OSError, ValueError) as error:
                 st.error(str(error) if isinstance(error,ValueError) else "Could not save the shared bundle.")
-    with st.expander("Prepare a contribution"):
-        st.caption("Nothing is uploaded. Select only platforms whose observation data you have permission to redistribute. "
-                   "The bundle includes platform, a public clip fingerprint, day, length band, and reach band.")
+
+
+
+def share_controls(projects, contributing):
+    from research_library import auto_share_settings, configure_auto_share
+
+    folder = contribution_folder()
+    stored = auto_share_settings(projects)
+    switch = "research-auto-share-switch"
+    opened = "research-share-open"
+
+    def toggle():
+        if st.session_state[switch]:
+            st.session_state[opened] = True
+        else:
+            try:
+                configure_auto_share(projects=projects)
+            except OSError:
+                st.session_state["research-share-error"] = "Could not turn off auto-share. Please try again."
+
+    if st.button("Share clip info", key="research-share-button", disabled=not contributing):
+        st.session_state[opened] = True
+    st.session_state[switch] = bool(stored)
+    st.toggle("Auto-share", key=switch, on_change=toggle, disabled=not contributing or folder is None,
+              help="Off by default. If you opt in, future eligible observations go to private curator review.")
+    if error := st.session_state.pop("research-share-error", None):
+        st.error(error)
+    if not st.session_state.get(opened) or not contributing:
+        return False
+    return True
+
+
+def contribution_panel(projects):
+    from research_library import auto_share_settings, configure_auto_share
+
+    with st.expander("Share public clip information", expanded=True):
+        st.caption("Only platform, a public clip fingerprint, dates, length band and view-count band are shared. "
+                   "No videos, transcripts, searches, reviews, or imports. Select platforms you have permission to share.")
+        folder = contribution_folder()
+        active = auto_share_settings(projects)
+        shown = str(folder) if folder is not None else None
+        if st.session_state.get("research-share-destination") != shown:
+            st.session_state["research-contribute-permission"] = False
+            st.session_state["research-share-destination"] = shown
+        if folder is not None:
+            st.text(f"Private submissions: {folder}")
+        if active:
+            st.caption("Auto-share is on for: " + ", ".join(active["platforms"]) + ".")
         def reset_permission():
             st.session_state["research-contribute-permission"] = False
-        selected=st.multiselect("Platforms to include", PLATFORMS, key="research-contribute-platforms",
-                                on_change=reset_permission)
-        rows=tuple(row for row in local if row[0] in selected)
-        st.caption(f"{len(rows)} unique clips would be included. Shared imports are never re-exported here.")
-        consent=st.checkbox("I have permission to share the selected public observations.",
-                            key="research-contribute-permission")
+        selected = st.multiselect("Platforms to include", PLATFORMS, key="research-contribute-platforms",
+                                  on_change=reset_permission)
+        rows = tuple(row for row in local_rows() if row[0] in selected)
+        st.caption(f"{len(rows)} archived clips can be shared once. Auto-share sends only future observations.")
+        consent = st.checkbox("I have permission to share the selected public observations.",
+                              key="research-contribute-permission")
         st.download_button("Download contribution", data=encode(rows), file_name="ezprop-research-contribution.json",
                            mime="application/json", key="research-contribute-download",
                            disabled=not rows or not consent, on_click="ignore")
+        if folder is None:
+            st.caption("Auto-share needs a configured private submissions folder. You can still download a bundle.")
+            return
+        if st.button("Send to shared submissions", key="research-contribute-send", disabled=not rows or not consent):
+            try:
+                save_contribution(selected, projects=projects, permission=consent)
+                st.success("Sent for curator review. The shared library was not changed.")
+            except (OSError, ValueError) as error:
+                st.error(str(error) if isinstance(error, ValueError) else "Could not save the contribution.")
+        if st.button("Enable auto-share" if not active else "Update auto-share platforms",
+                     key="research-auto-share-confirm", disabled=not selected or not consent):
+            try:
+                configure_auto_share(selected, projects=projects, permission=consent, destination=str(folder))
+            except (OSError, ValueError) as error:
+                st.error(str(error) if isinstance(error, ValueError) else "Could not save auto-share.")
+            else:
+                st.toast("Auto-share is on for future observations only.")
+                st.rerun()

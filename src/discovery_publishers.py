@@ -29,6 +29,9 @@ class Publisher:
     topic: str = "Other"
     article_feed: str = ""
     sample_views: int | None = None
+    sample_video: str = ""
+    sample_likes: int | None = None
+    sample_date: str = ""
 
     @property
     def url(self):
@@ -70,13 +73,13 @@ def _lookup(query, limit):
 
 
 def _pick(entries, limit, *, excluded_names=(), excluded_ids=(), excluded_handles=()):
-    from youtube import unavailable_reason
+    from youtube import VIDEO_ID, unavailable_reason, video_id, video_post_date, youtube_url
 
     names = {publisher_key(name) for name in excluded_names}
     ids = set(excluded_ids)
     handles = {handle.casefold() for handle in excluded_handles if handle.startswith("@")}
     results = []
-    views = {}
+    views, samples = {}, {}
     for item in entries:
         if not isinstance(item, dict) or unavailable_reason(item):
             continue
@@ -90,10 +93,23 @@ def _pick(entries, limit, *, excluded_names=(), excluded_ids=(), excluded_handle
         count = item.get("view_count")
         if type(count) is int and count >= 0:
             views[channel_id] = max(count, views.get(channel_id, 0))
+        weight = count if type(count) is int and count >= 0 else -1
+        if weight > samples.get(channel_id, (-2,))[0]:
+            try:
+                ident = item.get("id")
+                url = youtube_url(ident if isinstance(ident, str) and VIDEO_ID.fullmatch(ident)
+                                  else video_id(item.get("url") or ""))
+            except (TypeError, ValueError):
+                url = ""
+            likes = item.get("like_count")
+            samples[channel_id] = (weight, url, likes if type(likes) is int and likes >= 0 else None,
+                                   video_post_date(item) or "")
         if channel_id not in ids and len(results) < limit:
             ids.add(channel_id)
             results.append(Publisher(channel_id, name))
-    return [replace(item, sample_views=views.get(item.channel_id)) for item in results]
+    return [replace(item, sample_views=views.get(item.channel_id), sample_video=samples[item.channel_id][1],
+                    sample_likes=samples[item.channel_id][2], sample_date=samples[item.channel_id][3])
+            for item in results]
 
 
 def discover_publishers(query, **exclusions):
@@ -284,7 +300,7 @@ def update_publishers(path, *, follow=None, remove=None, articles=None):
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
                                          delete=False) as output:
             temp = Path(output.name)
-            json.dump([{key: value for key, value in asdict(item).items() if key != "sample_views"}
+            json.dump([{key: value for key, value in asdict(item).items() if key in {"channel_id", "name", "topic", "article_feed"}}
                        for item in items], output, ensure_ascii=False)
         try:
             temp.replace(path)

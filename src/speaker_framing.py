@@ -233,6 +233,21 @@ def detect_faces(mp, landmarker, rgb, regions):
     return faces
 
 
+class LastFrameFaces:
+    """Reuse IMAGE-mode inference only for an exactly identical adjacent frame."""
+
+    def __init__(self, detect):
+        self.detect = detect
+        self.rgb = None
+        self.faces = None
+
+    def __call__(self, rgb):
+        if self.rgb is None or not np.array_equal(self.rgb, rgb):
+            self.faces = self.detect(rgb)
+            self.rgb = rgb
+        return self.faces
+
+
 def plan_framing(run, source, start, end, words, models, size=(720, 1280)):
     import mediapipe as mp
 
@@ -270,6 +285,7 @@ def plan_framing(run, source, start, end, words, models, size=(720, 1280)):
     regions = None
     with av.open(BytesIO(pixels), format="nut") as video:
         with mp.tasks.vision.FaceLandmarker.create_from_options(options) as landmarker:
+            scan_faces = LastFrameFaces(lambda rgb: detect_faces(mp, landmarker, rgb, regions))
             for index, frame in enumerate(video.decode(video=0)):
                 rgb = frame.to_ndarray(format="rgb24")
                 aspect = frame.width / frame.height
@@ -286,7 +302,7 @@ def plan_framing(run, source, start, end, words, models, size=(720, 1280)):
                             (0, y0, round(frame.width * 0.58), y1),
                             (round(frame.width * 0.42), y0, frame.width, y1),
                         ]
-                observations.append(detect_faces(mp, landmarker, rgb, regions))
+                observations.append(scan_faces(rgb))
 
     frame_count = len(observations)
     if frame_count < SAMPLE_FPS:

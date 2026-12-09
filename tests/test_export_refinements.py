@@ -52,6 +52,63 @@ class ExportRefinementsTest(TestCase):
             self.assertFalse((project / "stale.mp4").exists())
 
 
+class OutputFormatTest(TestCase):
+    def test_dimensions_legacy_presets_and_marker_compatibility(self):
+        from dataclasses import asdict
+        from clip_presets import normalize_settings
+        from pipeline import ASPECT_RATIOS, RESOLUTIONS, ClipSettings, ExportSettings, output_size, render_marker
+        tiers = {size[0]: label for label, size in RESOLUTIONS.items()}
+        self.assertEqual(output_size("Landscape (16:9)", tiers[480]), (854, 480))
+        self.assertEqual(output_size("Portrait (4:5)", tiers[1080]), (1080, 1350))
+        self.assertEqual(output_size("Classic (4:3)", tiers[1440]), (1920, 1440))
+        self.assertEqual(output_size("Vertical (9:16)", tiers[2160]), (2160, 3840))
+        for aspect in ASPECT_RATIOS:
+            for tier in RESOLUTIONS:
+                self.assertTrue(all(dim % 2 == 0 for dim in output_size(aspect, tier)))
+        saved = ExportSettings.from_saved({"resolution": tiers[720]})
+        self.assertEqual(saved.size, (720, 1280))
+        self.assertNotIn("aspect", render_marker(saved)["export"])
+        export = ExportSettings(resolution=tiers[1440], aspect="Classic (4:3)")
+        settings = normalize_settings({"clips": asdict(ClipSettings()), "export": asdict(export)})
+        self.assertEqual(ExportSettings.from_saved(settings["export"]).size, (1920, 1440))
+        self.assertEqual(render_marker(export)["export"]["aspect"], "Classic (4:3)")
+        settings["export"]["aspect"] = "Unknown"
+        with self.assertRaises(ValueError):
+            normalize_settings(settings)
+
+    def test_real_clip_and_creator_exports_honor_new_formats(self):
+        if not all(shutil.which(os.getenv(tool.upper(), tool)) for tool in ("ffmpeg", "ffprobe")):
+            self.skipTest("FFmpeg is required for real encode.")
+        from pipeline import RESOLUTIONS, ExportSettings, render
+        from video_creator import Scene, build
+        tiers = {size[0]: label for label, size in RESOLUTIONS.items()}
+        def dimensions(path):
+            stream = next(item for item in probe(path)["streams"] if item["codec_type"] == "video")
+            return stream["width"], stream["height"]
+        with TemporaryDirectory() as temp:
+            project = Path(temp)
+            work = project / "work"
+            work.mkdir()
+            run("ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30",
+                "-f", "lavfi", "-i", "sine=frequency=440", "-t", "0.8",
+                "-c:v", "libx264", "-c:a", "aac", project / "source.mp4")
+            clip = {"id": 1, "start": 0, "end": 15}
+            export = ExportSettings(resolution=tiers[480], aspect="Portrait (4:5)", framing="Center crop", captions=False)
+            self.assertEqual(dimensions(render(project, clip, [], settings=export)), (480, 600))
+            prepare_export(project, clip, work, "Classic (4:3)", "None", "Fit full source", 290,
+                           resolution=tiers[1440])
+            self.assertEqual(dimensions(work / "clip.mp4"), (1920, 1440))
+            full = project / "full"
+            full.mkdir()
+            prepare_export(project, clip, full, "Landscape (16:9)", "None", "Center crop", 290,
+                           resolution=tiers[2160])
+            self.assertEqual(dimensions(full / "clip.mp4"), (3840, 2160))
+            scenes = [Scene("Opening", "", hold=.75), Scene("Close", "", hold=.75, transition="Crossfade")]
+            output, _ = build(scenes, project, "Landscape (16:9)", "Off", resolution=tiers[2160],
+                              transition_ms=250)
+            self.assertEqual(dimensions(output / "video.mp4"), (3840, 2160))
+
+
 class FramingValidationTest(TestCase):
     def test_unrecognized_source_framing_is_reported_before_encoding(self):
         from pipeline import ExportSettings, SOURCE_FRAMINGS, encode_clip

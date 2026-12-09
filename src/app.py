@@ -20,10 +20,15 @@ from clip_export import (
 from manual_layout import MANUAL_FRAMINGS, Panel, default_panels
 from subtitle_edits import revision as subtitle_revision
 from feeds import (
-    ArchiveIndex, DiscoveryMetrics, FEEDS, HISTORY_FOCUSES, RIGHT_LEANING_ARCHIVES, TOPICS, VIDEO_ARCHIVES,
+    ArchiveIndex, DiscoveryMetrics, Story, FEEDS, HEALTH_FEED_TYPES, HEALTH_TOPIC, HISTORY_FOCUSES,
+    RIGHT_LEANING_ARCHIVES, TOPICS, VIDEO_ARCHIVES,
     collect_feeds, collect_followed_feeds, collect_video_catalog, followed_articles, group_stories,
-    rank_stories, snapshot_details, snapshot_selection, with_video_metrics,
+    publisher_source_only, rank_stories, reviewed_health_download, reviewed_health_stories, snapshot_details, snapshot_selection,
+    story_source_only, with_video_metrics,
 )
+from page_snapshots import PageSnapshots
+from health_media import health_download
+from link_audio import probe_link_audio
 from clip_research import (
     EXTRA_PLATFORMS, IMPORT_LIMIT, import_path as research_import_path, parse_observations,
     report as clip_research_report, twitch_config,
@@ -33,16 +38,20 @@ from discovery_publishers import (
     PublisherDirectory, ranked_publishers, update_publishers,
 )
 from pipeline import (
-    FPS, IDEOLOGIES, RESOLUTIONS, SOURCE_FRAMINGS, ClipSettings, ExportSettings, active_speaker_color, clip_file,
-    project_settings, read_json, render_is_current, write_json,
+    ASPECT_RATIO_HELP, FPS, IDEOLOGIES, RESOLUTIONS, RESOLUTION_HELP,
+    SOURCE_FRAMINGS, ClipSettings, ExportSettings, active_speaker_color, clip_file,
+    project_settings, read_json, render_is_current, resolution_label, write_json,
 )
 from movie_discovery import CUSTOM as CUSTOM_MOVIE_TOPIC, FEATURED_GENRES, discover_movie_clips, mixed_movie_clips
 from publisher_articles import article_feed_url
 from xml.etree.ElementTree import ParseError
 from jobs import STAGE_LABELS, active_job, enqueue, list_jobs, restore_source, retry_job, trash_source, trashed_sources
+import buffer_connection
+import update_control
+from trash_retention import OPTION as TRASH_RETENTION_OPTION
 from publishing import (
     DESTINATIONS, RETRYABLE, Buffer, clean_rejected, labeled_clips, queue, read_review,
-    review_decision, save_destinations, save_review, submit_drafts,
+    review_decision, save_destinations, save_review, submit_drafts, submit_exported_draft,
 )
 from social_suggestions import active as shorts_research_active, local_cache, short_title, topic_hashtags, typical_title_words
 from workspace import COOKIE, LOCAL_OWNER, local_mode, project_root, session_owner, sign_out
@@ -50,17 +59,21 @@ from youtube import link_thumbnail, search_youtube, video_id, youtube_url
 
 SAMPLE_VIDEO = Path(__file__).resolve().parents[1] / "assets/sample.mp4"
 ONLINE_SAMPLE_URL = "https://www.youtube.com/watch?v=pRSaSwbiMhE"
-SELECTED_SAMPLE_NAME = "selected-sample.mp4"
-SELECTED_SAMPLE_ORIGIN = ONLINE_SAMPLE_URL + "&t=84s"
 APP_NAME = "EZProp"
 PAGES = {
     "Home": ("home", "Home"), "Find Content": ("discover", "Discover"), "Add Source": ("add", "Add video"),
     "Saved": ("saved", "Saved videos"), "Queue": ("queue", "Processing queue"), "Review": ("review", "Review clips"),
     "Waiting": ("waiting", "Needs review"), "Approved": ("approved", "Approved clips"),
     "Rejected": ("rejected", "Rejected clips"), "Settings": ("settings", "Settings"),
-    "How it works": ("how-it-works", "How it works"),
+    "About EZProp": ("about", "About EZProp"),
     "Create video": ("create-video", "Create video"),
 }
+ABOUT_TABS = ("How it works", "License Info", "Privacy Notice", "Patch Notes")
+legacy_about = st.session_state.get("page")
+if legacy_about in ABOUT_TABS[:2]:
+    st.session_state["page"] = "About EZProp"
+    st.session_state["about-tab"] = legacy_about
+
 JOB_STEPS = {"Importing": "Import", "Transcribing": "Transcribe", "Finding moments": "Find moments", "Rendering": "Render"}
 VOLUME_CONTROL = """<label class="preview-volume"><input class="ez-range" type="range" min="0" max="100" value="100"
     aria-label="Preview volume"><output>100%</output></label>"""
@@ -147,7 +160,7 @@ def saved_picks(project):
 def clip_decisions(project, picks):
     review = read_review(project)["clips"]
     decisions = {clip["id"]: review_decision(review.get(str(clip["id"]), {})) for clip in picks or []}
-    return {clip_id: decision for clip_id, decision in decisions.items() if decision != "Trash"}
+    return {clip_id: decision for clip_id, decision in decisions.items() if decision not in {"Trash", "Purged"}}
 
 
 def decision_counts(decisions):
@@ -298,15 +311,43 @@ def open_upload():
     open_story_source("", "Upload MP4")
 
 
+def open_health_visual(url):
+    st.session_state.pop("create-linked-source", None)
+    st.session_state["create-health-visual"] = url
+    set_page("Create video")
+
+
+def check_story_link(url):
+    st.session_state["route-video-link"] = url
+
+
+@st.cache_data(ttl=900, max_entries=100, show_spinner=False)
+def link_has_audio(url):
+    return probe_link_audio(url)
+
+
+def route_story_link(url):
+    if not local_mode():
+        return
+    with st.spinner("Checking for an audio track..."):
+        track = link_has_audio(url)
+    if track is False and os.name == "nt":
+        if health_download(url):
+            open_health_visual(url)
+        else:
+            st.session_state.pop("create-health-visual", None)
+            st.session_state["create-linked-source"] = url
+            set_page("Create video")
+    else:
+        open_story_source(url, "Link")
+        if track is None:
+            st.session_state["route-audio-unknown"] = True
+
+
 def open_story_source(url, method):
     st.session_state["add_source_url"] = url
     st.session_state["source_method"] = method
     set_page("Add Source")
-
-
-def open_selected_sample(path):
-    open_story_source(SELECTED_SAMPLE_ORIGIN, "Local path")
-    st.session_state["local_video_path"] = str(path)
 
 
 @st.cache_resource(show_spinner=False)
@@ -324,13 +365,31 @@ def fetch(function, *args):
     return result.result()
 
 
-@st.cache_data(ttl=1800, show_spinner=False)
 def feed_snapshot(include_pbs, followed=()):
     stories, unavailable = collect_feeds(include_pbs=include_pbs)
     if followed:
         extra, failed = collect_followed_feeds(followed)
         return group_stories((*extra, *stories)), [*unavailable, *failed]
     return stories, unavailable
+
+
+@st.cache_resource(show_spinner=False)
+def public_feed_cache():
+    return PageSnapshots(feed_snapshot, accept=lambda old, new: not old or bool(new[0]) or not old[0])
+
+
+@st.cache_resource(show_spinner=False)
+def snapshot_detail_cache():
+    return PageSnapshots(snapshot_details)
+
+
+@st.fragment(run_every=1.0)
+def page_snapshot_status(source, key, version, label):
+    cache = public_feed_cache() if source == "public" else snapshot_detail_cache()
+    state = cache.peek(*key)
+    if not state.loading or state.version != version:
+        st.rerun()
+    st.caption(label)
 
 
 @st.cache_resource(show_spinner=False)
@@ -393,35 +452,65 @@ def story_action_key(story):
     return hashlib.sha256((story.url + "\0" + story.recording).encode()).hexdigest()[:20]
 
 
-def story_card(index, story, details):
-    thumbnail = link_thumbnail(story.thumbnail)
-    if not thumbnail and story.recording:
+def discovery_preview(label, thumbnail=None, *, recording=None, compact=False, fallback=None):
+    """Always show a labelled preview; broken images reveal the built-in placeholder."""
+    from urllib.parse import quote
+    safe = link_thumbnail(thumbnail)
+    if not safe and recording:
         try:
-            thumbnail = link_thumbnail(None, video_id(story.recording))
+            safe = link_thumbnail(None, video_id(recording))
         except ValueError:
             pass
+    size = ' style="width:72px;flex:none"' if compact else ""
+    art = ""
+    if safe:
+        url = quote(safe, safe=":/?&=%#@+!$*,;~-_.")
+        art = (f'<div class="discover-preview-art" style="background-image:url({escape(url, quote=True)})"'
+               ' aria-hidden="true"></div>')
+    st.html(f'<div class="discover-preview"{size}><span>{escape(fallback or label)}</span>{art}</div>', width=72 if compact else "stretch")
+
+
+def story_card(index, story, details):
     action_key = story_action_key(story)
     label = "Video" if story.recording else "Article"
-    picture = (f'<img src="{escape(thumbnail, quote=True)}" alt="" loading="lazy" referrerpolicy="no-referrer">'
-               if thumbnail else "")
+    link_only = story_source_only(story)
+    reviewed = reviewed_health_download(story)
+    if story.topic == HEALTH_TOPIC:
+        detail = "Official download • silent visual" if reviewed else "Source link only"
+        details = [*details, HEALTH_FEED_TYPES.get(story.source, "Health source"), detail]
+    elif link_only:
+        details = [*details, "Source link only"]
+    else:
+        details = [*details, "Reuse rights not verified"]
     if story.published:
         details = [*details, "Posted " + story.published.strftime("%b %d, %Y")]
-    if counts := story_engagement_text(story):
+    elif story.updated:
+        details = [*details, "Updated " + story.updated.strftime("%b %d, %Y")]
+    else:
+        details = [*details, "Date unavailable"]
+    if counts := story_engagement_text(story, show_unavailable=True):
         details = [*details, counts]
     with st.container(key=f"card-story-{index}", border=True):
-        st.html(f'<div class="discover-preview"><span>{label}</span>{picture}</div>')
+        discovery_preview(label, story.thumbnail, recording=story.recording,
+                          fallback=f"{story.source} | {label}")
         st.text(story.title)
         st.caption(" · ".join(details))
         with st.container(key=f"story-actions-{index}", horizontal=True, vertical_alignment="center"):
-            if story.recording and local_mode():
+            if reviewed and local_mode():
+                st.button("Import visual", key=f"story-health-visual-{action_key}", icon=":material/add_to_photos:",
+                          on_click=open_health_visual, args=(reviewed.url,))
+            elif story.recording and local_mode() and not link_only:
                 st.button("Use this video", key=f"story-link-{action_key}", icon=":material/content_cut:", width="stretch",
-                          on_click=open_story_source, args=(story.recording, "Link"))
-            if story.recording:
+                          on_click=check_story_link, args=(story.recording,))
+            if reviewed:
+                st.link_button("Source & reuse", reviewed.page, type="tertiary", icon=":material/open_in_new:")
+            elif story.recording:
                 st.link_button("Watch", story.recording, type="tertiary", icon=":material/play_circle:")
-            if story.url != story.recording:
+            if not reviewed and story.url != story.recording:
                 st.link_button("Read", story.url, type="tertiary", icon=":material/article:")
-            st.button("Upload MP4", key=f"story-upload-{action_key}", type="tertiary", icon=":material/upload:",
-                      on_click=open_story_source, args=(story.recording or story.url, "Upload MP4"))
+            if story.topic != HEALTH_TOPIC:
+                st.button("Upload MP4", key=f"story-upload-{action_key}", type="tertiary", icon=":material/upload:",
+                          on_click=open_story_source, args=(story.recording or story.url, "Upload MP4"))
         if story.related:
             with st.expander("Related coverage"):
                 for source, url in story.related:
@@ -439,7 +528,6 @@ def archives_panel(followed=()):
         archive_refresh_status(is_local, followed, version)
     elif error:
         st.caption("Some archive checks could not finish. Use Refresh to retry.")
-    publishers = sorted({story.source for story in stories}, key=str.casefold)
     search, topics, sources, order = st.columns([2, 1, 1, 1.25])
     query = search.text_input(
         "Search recordings", placeholder="Search headlines, videos, or publishers",
@@ -448,6 +536,9 @@ def archives_panel(followed=()):
     topic = topics.selectbox(
         "Topic", ("All topics", *TOPICS), key="content-topic", on_change=set_content_page, args=(1,),
     )
+    if topic == HEALTH_TOPIC:
+        stories = [*reviewed_health_stories(), *stories]
+    publishers = sorted({story.source for story in stories}, key=str.casefold)
     publisher = sources.selectbox(
         "Publisher", ("All publishers", *publishers), key="content-publisher", on_change=set_content_page, args=(1,),
     )
@@ -456,6 +547,8 @@ def archives_panel(followed=()):
         key="content-sort", on_change=set_content_page, args=(1,),
     )
     history_focus = "All history"
+    if topic == HEALTH_TOPIC:
+        health_references()
     if topic == "History":
         history_focus = st.selectbox(
             "History focus", (history_focus, *HISTORY_FOCUSES), width=340,
@@ -514,9 +607,9 @@ def archives_panel(followed=()):
 
 
 def refresh_discovery():
-    feed_snapshot.clear()
+    public_feed_cache().invalidate()
+    snapshot_detail_cache().invalidate()
     st.session_state['archive_refresh_requested'] = True
-    home_snapshot.clear()
     set_content_page(1)
     st.session_state["finder_limit"] = 30
     st.session_state["discovery_notice"] = "Requested fresh results from the current sources."
@@ -544,14 +637,20 @@ def change_follow(item, topic=None):
         reason = str(error) if isinstance(error, ValueError) else "Couldn't save your followed publishers."
         st.session_state["publisher_action_error"] = f"Couldn't {action}: {reason}"
     else:
-        feed_snapshot.clear()
-        home_snapshot.clear()
         st.session_state["archive_refresh_requested"] = True
 
 
 @st.cache_resource(show_spinner=False)
 def publisher_directory():
     return PublisherDirectory()
+
+
+def publisher_sample_info(item):
+    likes = f"{item.sample_likes:,} sample likes" if item.sample_likes is not None else "Sample likes unavailable"
+    details = [item.sample_date or "Sample date unavailable", likes]
+    if item.sample_views is None:
+        details.insert(0, "Sample views unavailable")
+    return " · ".join(details)
 
 
 @st.fragment(run_every=3)
@@ -577,8 +676,10 @@ def automatic_publishers(followed):
     st.caption(f"Showing {start + 1}–{min(start + 15, len(rows))} of {len(rows)} channels.")
     for rank, item in enumerate(rows[start:start + 15], start + 1):
         with st.container(horizontal=True, vertical_alignment="center", key=f"directory-{item.channel_id}"):
+            discovery_preview("Publisher", recording=item.sample_video, compact=True, fallback=item.name[:2].upper())
             label = f"#{rank} · {item.name} · {item.sample_views:,} views" if item.sample_views is not None else f"{item.name} · Views unavailable"
             st.text(label, width="stretch")
+            st.caption(publisher_sample_info(item))
             st.link_button("View channel", item.url, type="tertiary", icon=":material/open_in_new:")
             if st.button("Following" if item.channel_id in known else "Follow",
                          key=f"directory-follow-{item.channel_id}", disabled=item.channel_id in known,
@@ -640,8 +741,10 @@ def publisher_panel(path, followed):
                 topic = st.selectbox("File followed channels under", ("Other", *TOPICS), key="publisher-follow-topic")
                 for rank, item in enumerate(ranked_publishers(candidates), 1):
                     with st.container(horizontal=True, vertical_alignment="center", key=f"publisher-row-{item.channel_id}"):
+                        discovery_preview("Publisher", recording=item.sample_video, compact=True, fallback=item.name[:2].upper())
                         label = f"#{rank} · {item.name} · {item.sample_views:,} views" if item.sample_views is not None else item.name
                         st.text(label, width="stretch")
+                        st.caption(publisher_sample_info(item))
                         st.link_button("View channel", item.url, type="tertiary", icon=":material/open_in_new:")
                         st.button("Following" if item.channel_id in known else "Follow",
                                   key=f"follow-{item.channel_id}", disabled=item.channel_id in known,
@@ -651,7 +754,9 @@ def publisher_panel(path, followed):
             st.markdown("**Followed publishers**")
             for item in followed:
                 with st.container(horizontal=True, vertical_alignment="center", key=f"publisher-row-followed-{item.channel_id}"):
+                    discovery_preview("Publisher", recording=item.sample_video, compact=True, fallback=item.name[:2].upper())
                     st.text(item.name, width="stretch")
+                    st.caption("Sample views and likes unavailable")
                     st.link_button("View channel", item.url, type="tertiary", icon=":material/open_in_new:")
                     st.button("Unfollow", key=f"unfollow-{item.channel_id}",
                               on_click=change_follow, args=(item,))
@@ -689,7 +794,13 @@ def movie_search_snapshot(topic, query):
 def movie_clips_panel():
     st.subheader("Movie clips", anchor=False)
     st.caption("YouTube scenes from films. Compare how stories are told; these are not historical evidence.")
-    st.caption("Westerns, war films, and heroic epics are featured first, alongside Egypt and mythology.")
+    featured = mixed_movie_clips()[:3]
+    st.markdown("#### Featured movie clips")
+    featured, known = enrich_movie_rows(featured)
+    with st.container(key="featured-movies", border=True):
+        for column, row in zip(st.columns(3), featured):
+            with column:
+                movie_card(row, featured=True)
     with st.form("movie-clip-search"):
         query = st.text_input("Film or scene (optional)", placeholder="Try Tombstone, Troy, or a character or theme",
                               max_chars=120).strip()
@@ -730,48 +841,56 @@ def movie_clips_panel():
         by_url = {}
         for row in all_rows:
             by_url.setdefault(row["url"], row)
-        rows = list(by_url.values())
+        rows = [row for url, row in by_url.items() if url not in {item["url"] for item in featured}]
     if not rows:
         return
     st.caption("Watching opens the original upload. Check usage rights before importing or sharing clips.")
+    st.markdown("#### Matching scenes" if query and saved_query == query else "#### More movie clips")
+    rows, _ = enrich_movie_rows(rows, known)
     with st.container(key="story-grid"):
         for row in rows:
-            identifier = video_id(row["url"])
-            thumbnail = link_thumbnail(None, identifier)
-            details = [row.get("channel") or "YouTube", row.get("genre", "Film scene")]
-            duration = row.get("duration")
-            if type(duration) is int or type(duration) is float:
-                details.append(format_time(duration))
-            if date := row.get("post_date"):
-                details.append("Posted " + date)
-            if counts := engagement_text(row):
-                details.append(counts)
-            with st.container(key=f"card-movie-{identifier}", border=True):
-                st.html(f'<div class="discover-preview"><span>Film scene</span>'
-                        f'<img src="{escape(thumbnail, quote=True)}" alt="" loading="lazy" referrerpolicy="no-referrer"></div>')
-                st.text(row["title"])
-                st.caption(" · ".join(details))
-                if why := row.get("why"):
-                    st.caption(why)
-                with st.container(horizontal=True):
-                    st.link_button("Watch on YouTube", row["url"], type="tertiary", icon=":material/play_circle:")
-                    if local_mode():
-                        st.button("Use this video", key=f"movie-use-{identifier}", on_click=open_story_source,
-                                  args=(row["url"], "Link"), icon=":material/content_cut:")
+            movie_card(row)
 
 
-def show_movie_mix():
-    st.session_state["discover-browse"] = "Movie clips"
+def enrich_movie_rows(rows, known=None):
+    store = discovery_metrics_cache()
+    seeds = tuple(Story(row["title"], row["url"], row.get("channel", "YouTube"),
+                        "Film scene", None, row["url"]) for row in rows
+                  if any(row.get(key) is None for key in ("view_count", "like_count", "post_date")))
+    ids = store.start(seeds)
+    current, pending = store.snapshot(ids)
+    if pending:
+        refresh_discover_metrics(ids, len(current))
+    def enrich(row):
+        data = (known or {}).get(video_id(row["url"]), {}) | current.get(video_id(row["url"]), {})
+        return {**row, **{key: data[key] for key in ("view_count", "like_count", "post_date", "duration")
+                           if row.get(key) is None and data.get(key) is not None}}
+    return [enrich(row) for row in rows], current
 
 
-def featured_movie_shelf():
-    with st.container(key="featured-movies", border=True):
-        title, action = st.columns([3, 1], vertical_alignment="center")
-        title.markdown("**Featured movie clips**")
-        action.button("Browse movie clips", key="discover-movies", on_click=show_movie_mix, type="tertiary")
-        for column, row in zip(st.columns(3), mixed_movie_clips()[:3]):
-            column.caption(row["genre"])
-            column.link_button(row["title"], row["url"], type="tertiary")
+def movie_card(row, *, featured=False):
+    identifier = video_id(row["url"])
+    genre = row.get("genre", "Film scene")
+    details = [row.get("channel") or "YouTube", genre]
+    if type(duration := row.get("duration")) in (int, float):
+        details.append(format_time(duration))
+    details.append("Posted " + row["post_date"] if row.get("post_date") else "Date unavailable")
+    details.append(engagement_text(row, show_unavailable=True))
+    prefix = "featured-movie" if featured else "movie"
+    with st.container(key=f"card-{prefix}-{identifier}", border=True):
+        discovery_preview("Film scene", row.get("thumbnail"), recording=row["url"])
+        st.text(row["title"])
+        st.caption(" · ".join(details))
+        link_only = publisher_source_only(row.get("channel"), row.get("channel_id"),
+                                          row.get("uploader_id"), urls=(row["url"],))
+        st.caption("Source link only" if link_only else "Reuse rights not verified")
+        if why := row.get("why"):
+            st.caption(why)
+        with st.container(horizontal=True):
+            st.link_button("Watch on YouTube", row["url"], type="tertiary", icon=":material/play_circle:")
+            if local_mode() and not link_only:
+                st.button("Use this video", key=f"{prefix}-use-{identifier}", on_click=check_story_link,
+                          args=(row["url"],), icon=":material/content_cut:")
 
 
 @st.fragment(run_every=30)
@@ -785,6 +904,12 @@ def clip_research_status():
     with st.expander("Research coverage and observations"):
         st.caption(note + (f" {counts}." if counts else " The first scan is still pending."))
         st.caption("Views show reach, not approval. A blank metric means unavailable, not zero.")
+        st.markdown(
+            "**Streaming clip research:** [Twitch Clips](https://dev.twitch.tv/docs/api/clips/) "
+            "uses the official API when configured, or a local CSV. "
+            "[Kick Clips](https://kickhex.net/clips) and [Rumble Shorts](https://rumble.com/shorts) "
+            "use authorized CSV observations only. They aren't scanned automatically."
+        )
         if not twitch_config():
             st.caption("Automatic Twitch Clips sampling is not configured. See the README for optional setup.")
         elif "Twitch Clips" not in summary["platforms"]:
@@ -820,16 +945,32 @@ def clip_research_status():
                 st.success("Imported observations cleared.")
 
 
+def health_references():
+    st.caption("Official updates and research leads, not medical advice. Only individually reviewed "
+               "downloads have an Import visual button. A listing alone does not grant reuse rights.")
+    with st.expander("Research and drug references"):
+        st.link_button("PubMed: medication safety", "https://pubmed.ncbi.nlm.nih.gov/?term=medication+safety&sort=date")
+        st.link_button("PubMed: randomized drug trials",
+                       "https://pubmed.ncbi.nlm.nih.gov/?term=drug+therapy+AND+randomized+controlled+trial%5Bpt%5D&sort=date")
+        st.link_button("Check drug labels", "https://dailymed.nlm.nih.gov/")
+        st.link_button("Look up a clinical trial", "https://clinicaltrials.gov/")
+        st.link_button("Patient explanations", "https://medlineplus.gov/")
+        st.caption("An indexed study or registered trial is not a treatment recommendation.")
+
 def find_content_panel():
     head = page_head("Discover")
-    st.caption("Browse a source, then choose Use this video to open it in Add video.")
+    st.caption("Use this video checks for an audio track. Videos with audio go to Add video; silent visuals go to Create video.")
     is_local = local_mode()
     views = ("Public feeds", "Video archives", "Movie clips") + (("Publishers", "Research library") if is_local else ())
+    if st.session_state.get("discover-browse") == HEALTH_TOPIC:
+        st.session_state["discover-browse"] = "Public feeds"
+        st.session_state["feed-topic"] = HEALTH_TOPIC
     browse = st.radio("Browse", views, horizontal=True,
                       label_visibility="collapsed", key="discover-browse")
     if browse == "Research library":
         from research_library_panel import library_panel
         library_panel(DATA, lambda: set_page("Settings"))
+        clip_research_status()
         return
     clip_research_status()
     if browse == "Movie clips":
@@ -858,15 +999,28 @@ def find_content_panel():
         return
     query = st.text_input("Search stories", placeholder="Search headlines or publishers").casefold().split()
     with st.expander("Story filters and sorting"):
-        topic = st.selectbox("Topic", ("All topics", *TOPICS))
+        topic = st.selectbox("Topic", ("All topics", *TOPICS), key="feed-topic")
         publisher_slot = st.empty()
         sort_order = st.selectbox("Sort order", ("Top stories", "Newest", "Most viewed"), key="feed-sort")
-        view = st.radio("Show", ("With video links", "Story leads", "All"), horizontal=True, key="find-content-show")
-    featured_movie_shelf()
-    waiting = skeleton(6)
-    stories, unavailable = fetch(feed_snapshot, local_mode(), followed)
-    waiting.empty()
+        health_kind = "All types"
+        if topic == HEALTH_TOPIC:
+            health_kind = st.selectbox("Source type", ("All types", *dict.fromkeys(HEALTH_FEED_TYPES.values())),
+                                       key="health-kind")
+            view = st.radio("Show", ("All", "With video links", "Story leads"), horizontal=True, key="health-feed-show")
+        else:
+            view = st.radio("Show", ("With video links", "Story leads", "All"), horizontal=True, key="find-content-show")
+    if topic == HEALTH_TOPIC:
+        health_references()
+    feed_key = (is_local, tuple(followed))
+    state = public_feed_cache().get(*feed_key)
+    if state.loading:
+        page_snapshot_status("public", feed_key, state.version, "Checking public feeds...")
+    elif state.error and state.value:
+        st.caption("Couldn't refresh public feeds. Showing the last available results.")
+    stories, unavailable = state.value or ([], [])
     st.session_state['archive_feed_seed'] = tuple(stories)
+    if topic == HEALTH_TOPIC:
+        stories = [*reviewed_health_stories(), *stories]
 
     publishers = sorted({story.source for story in stories} | {item.name for item in followed}, key=str.casefold)
     publisher = publisher_slot.selectbox(
@@ -885,18 +1039,22 @@ def find_content_panel():
     matches = [
         story for story in stories
         if (topic == "All topics" or story.topic == topic)
+        and (health_kind == "All types" or HEALTH_FEED_TYPES.get(story.source) == health_kind)
         and (publisher == "All publishers" or story.source == publisher
              or (publisher == "Right-leaning / libertarian" and story.source in right_leaning))
         and (view == "All" or bool(story.recording) == (view == "With video links"))
         and all(term in f"{story.title} {story.source}".casefold() for term in query)
     ]
-    filters = (tuple(query), topic, view, publisher, sort_order)
+    filters = (tuple(query), topic, view, publisher, sort_order, health_kind)
     page_size = 30
     if st.session_state.get("finder_filters") != filters:
         st.session_state.finder_filters = filters
         st.session_state.finder_limit = page_size
     if not matches:
-        if stories:
+        if state.loading:
+            if not stories:
+                skeleton(4)
+        elif stories:
             empty_state("No stories match these filters")
         else:
             empty_state("No stories are available right now", "The public feeds didn’t respond. Try again in a few minutes.")
@@ -934,7 +1092,7 @@ def home_panel(projects):
                         prepare = action.form_submit_button("Continue", type="primary", width="stretch",
                                                             icon=":material/arrow_forward:", icon_position="right")
                     if prepare and url.strip():
-                        open_story_source(url.strip(), "Link")
+                        check_story_link(url.strip())
                         st.rerun()
                 with st.container(horizontal=True):
                     st.button(
@@ -942,18 +1100,12 @@ def home_panel(projects):
                         icon=":material/upload:", on_click=open_upload,
                     )
                     if local_mode():
-                        selected_sample = DATA.parent / SELECTED_SAMPLE_NAME
-                        if selected_sample.is_file() and not selected_sample.is_symlink():
-                            st.button("Try a sample", type="tertiary", icon=":material/play_circle:",
-                                      help="Use the selected 20-second Alexander excerpt from this workspace.",
-                                      on_click=open_selected_sample, args=(selected_sample,))
-                        else:
-                            st.button("Try a sample", type="tertiary", icon=":material/play_circle:",
-                                      help="Open the Alexander sample from ClipZone on YouTube. Requires internet.",
-                                      on_click=open_story_source, args=(ONLINE_SAMPLE_URL, "Link"))
                         if SAMPLE_VIDEO.is_file():
-                            st.button("Try offline sample", type="tertiary", icon=":material/movie:",
+                            st.button("Try a sample", type="tertiary", icon=":material/play_circle:",
+                                      help="Practice with the original EZProp sample, no internet needed.",
                                       on_click=open_story_source, args=("", "Sample"))
+                        st.link_button("Watch film example", ONLINE_SAMPLE_URL, type="tertiary",
+                                       help="External viewing link; reuse rights are not verified.")
         st.html('<img class="hero-art" src="/studio/hero.svg" alt="">')
 
     waiting = st.session_state.get("waiting_clip_count", 0)
@@ -1000,23 +1152,27 @@ def recent_videos(projects):
                               on_click=open_source_clips, args=(project.name,))
 
 
-@st.cache_data(ttl=1800, show_spinner=False)
-def home_snapshot(stories):
-    return snapshot_details(stories)
-
-
-def engagement_text(counts, *, include_dislikes=False):
+def engagement_text(counts, *, include_dislikes=False, show_unavailable=False):
     fields = [("view_count", "views"), ("like_count", "likes")]
     if include_dislikes:
         fields.append(("dislike_count", "dislikes"))
-    return " · ".join(
-        f"{count:,} {label}"
-        for field, label in fields if type(count := counts.get(field)) is int and count >= 0
-    )
+    if "comment_count" in counts:
+        fields.append(("comment_count", "comments"))
+    parts = []
+    for field, label in fields:
+        count = counts.get(field)
+        if type(count) is int and count >= 0:
+            parts.append(f"{count:,} {label}")
+        elif show_unavailable and field in ("view_count", "like_count"):
+            parts.append(f"{label.capitalize()} unavailable")
+    return " · ".join(parts)
 
 
-def story_engagement_text(story):
-    counts = engagement_text({"view_count": story.view_count, "like_count": story.like_count})
+def story_engagement_text(story, *, show_unavailable=False):
+    if show_unavailable and not story.recording and story.view_count is None and story.like_count is None:
+        return "Views and likes not reported"
+    counts = engagement_text({"view_count": story.view_count, "like_count": story.like_count},
+                             show_unavailable=show_unavailable)
     return f"Video: {counts}" if counts and story.recording and story.recording != story.url else counts
 
 
@@ -1025,17 +1181,30 @@ def home_feeds():
         st.subheader("Today’s snapshot", anchor=False)
         st.button("Open Discover", type="tertiary", icon=":material/arrow_forward:", icon_position="right",
                   on_click=set_page, args=("Find Content",))
-    waiting = skeleton(6, "26rem", "6.5rem")
-    stories, _ = fetch(feed_snapshot, local_mode(), current_followed() or ())
+    feed_key = (local_mode(), tuple(current_followed() or ()))
+    state = public_feed_cache().get(*feed_key)
+    if state.loading:
+        page_snapshot_status("public", feed_key, state.version, "Checking public feeds...")
+    elif state.error and state.value:
+        st.caption("Couldn't refresh public feeds. Showing the last available results.")
+    stories, _ = state.value or ([], [])
     shortlist = snapshot_selection(stories, recording=True, limit=5)
     articles = snapshot_selection(stories, recording=False)
-    enriched = fetch(home_snapshot, tuple(shortlist + articles)) if stories else []
-    videos = snapshot_selection(enriched[:len(shortlist)], recording=True)
-    entries = videos + enriched[len(shortlist):]
-    waiting.empty()
+    entries = shortlist + articles
     if not entries:
-        st.caption("Public feeds are temporarily unavailable.")
+        if not state.loading:
+            st.caption("Public feeds are temporarily unavailable.")
         return
+    detail_key = (tuple(entries),)
+    detail = snapshot_detail_cache().get(*detail_key)
+    if detail.loading:
+        page_snapshot_status("details", detail_key, detail.version, "Adding thumbnails and engagement...")
+    if detail.value is not None:
+        enriched = detail.value
+        videos = snapshot_selection(enriched[:len(shortlist)], recording=True)
+        entries = videos + enriched[len(shortlist):]
+    else:
+        videos = shortlist
 
     with st.container(key="home-snapshot"):
         for column, group, heading in zip(st.columns(2, gap="large"), (entries[:len(videos)], entries[len(videos):]),
@@ -1046,6 +1215,7 @@ def home_feeds():
                 st.markdown(f"#### {heading}")
                 for story in group:
                     date = story.published.strftime("%b %d, %Y") if story.published else ""
+                    rights = "Source link only" if story_source_only(story) else "Reuse rights not verified"
                     byline = " · ".join(filter(None, (story.source, date, "Following" if story.followed else "")))
                     counts = story_engagement_text(story)
                     thumbnail = (
@@ -1060,11 +1230,11 @@ def home_feeds():
                             'target="_blank" rel="noopener noreferrer">'
                             f'<span class="snapshot-thumbnail" aria-hidden="true">{thumbnail}</span>'
                             f'<span class="snapshot-copy"><strong>{escape(story.title)}</strong>'
-                            f'<span class="snapshot-byline">{escape(byline)}</span>{metadata}</span></a>'
+                            f'<span class="snapshot-byline">{escape(byline)} | {rights}</span>{metadata}</span></a>'
                         )
-                        if story.recording and local_mode():
+                        if story.recording and local_mode() and not story_source_only(story):
                             st.button("Use this video", key=f"home-story-{story_action_key(story)}", type="tertiary",
-                                      icon=":material/content_cut:", on_click=open_story_source, args=(story.recording, "Link"))
+                                      icon=":material/content_cut:", on_click=check_story_link, args=(story.recording,))
 
 
 def source_settings(defaults, *, preset_revision=None):
@@ -1094,16 +1264,21 @@ def source_settings(defaults, *, preset_revision=None):
             help="EZProp may return fewer clips when fewer moments meet the selection criteria.",
         )
         st.markdown("#### Picture")
-        size, crop = st.columns(2)
+        shape, size = st.columns(2)
+        aspect = shape.selectbox(
+            "Aspect ratio", tuple(ASPECT_RATIOS), index=tuple(ASPECT_RATIOS).index(export.aspect),
+            key=f"aspect-{draft}", help=ASPECT_RATIO_HELP,
+        )
         resolution = size.selectbox(
-            "Resolution", list(RESOLUTIONS), index=list(RESOLUTIONS).index(export.resolution),
-            key=f"resolution-{draft}",
+            "Resolution", tuple(RESOLUTIONS), index=tuple(RESOLUTIONS).index(export.resolution),
+            key=f"resolution-{draft}", format_func=lambda value: resolution_label(aspect, value),
+            help=RESOLUTION_HELP,
         )
         framings = SOURCE_FRAMINGS
-        framing = crop.selectbox(
+        framing = st.selectbox(
             "Framing", framings, index=framings.index(export.framing),
             key=f"framing-{draft}",
-            help="Auto speaker tracking crops the vertical clip around the visible speaker.",
+            help="Auto speaker tracking frames the chosen aspect ratio around the visible speaker.",
         )
         st.markdown("#### Captions")
         captions = st.toggle("Burn captions into video", export.captions, key=f"captions-{draft}")
@@ -1167,7 +1342,7 @@ def source_settings(defaults, *, preset_revision=None):
     settings = ExportSettings(
         resolution, framing, captions, text_color.upper(), highlight_color.upper(),
         font_size, margin, speaker_colors, first_speaker_color.upper(), second_speaker_color.upper(),
-        auto_speaker_colors=speaker_mode == "Auto-detect",
+        auto_speaker_colors=speaker_mode == "Auto-detect", aspect=aspect,
     )
     return {"clips": asdict(ClipSettings(minimum, maximum, count, ideology)),
             "export": asdict(settings), "destinations": destinations}
@@ -1323,10 +1498,15 @@ def video_search_panel():
                     if provider == "YouTube":
                         videos = search_youtube(query)
                     else:
-                        stories, unavailable = feed_snapshot(True, current_followed() or ())
+                        key = (True, tuple(current_followed() or ()))
+                        state = public_feed_cache().get(*key, grace=3)
+                        stories, unavailable = state.value or ([], [])
+                        if state.loading and not stories:
+                            st.info("Public feeds are still loading. Try the search again shortly.")
                         terms = query.casefold().split()
                         videos = [
-                            {"url": story.recording, "title": story.title, "channel": story.source,
+                            {"url": story.recording, "title": story.title, "channel": story.source, "thumbnail": story.thumbnail,
+                             "source_only": story_source_only(story),
                              "post_date": story.published.date().isoformat() if story.published else None,
                              "view_count": story.view_count, "like_count": story.like_count}
                             for story in rank_stories(stories, query=terms) if story.recording and
@@ -1344,19 +1524,27 @@ def video_search_panel():
         st.info("No videos matched that search.")
     for index, video in enumerate(videos or ()):
         with st.container(key=f"card-search-{index}", border=True):
+            discovery_preview("Video", video.get("thumbnail"), recording=video["url"])
             st.text(video["title"])
             details = [video["channel"]] if video.get("channel") else []
             if video.get("post_date"):
                 details.append(f"Posted {video['post_date']}")
+            else:
+                details.append("Date unavailable")
             if video.get("duration"):
                 details.append(format_time(video["duration"]))
             if details:
                 st.caption(" · ".join(details))
-            if counts := engagement_text(video, include_dislikes=True):
+            if counts := engagement_text(video, include_dislikes=True, show_unavailable=True):
                 st.caption(counts)
             with st.container(horizontal=True):
-                st.button("Use this video", key=f"search-video-{index}", icon=":material/content_cut:", on_click=open_story_source,
-                          args=(video["url"], "Link"))
+                if video.get("source_only") or publisher_source_only(
+                    video.get("channel"), video.get("channel_id"), video.get("uploader_id"), urls=(video["url"],),
+                ):
+                    st.caption("Source link only")
+                else:
+                    st.button("Use this video", key=f"search-video-{index}", icon=":material/content_cut:",
+                              on_click=check_story_link, args=(video["url"],))
                 st.link_button("Watch", video["url"], type="tertiary", icon=":material/play_circle:")
 
 
@@ -1435,6 +1623,10 @@ def source_preset_save_controls(settings, selected, available):
 
 def source_panel(defaults):
     head = page_head("Add video")
+    if st.session_state.pop("route-audio-unknown", False):
+        st.info("An audio track could not be confirmed. The link is ready here; for a silent video, use Create video.")
+    st.caption("For external media, confirm you have permission for your intended use before clipping or sharing. "
+               "A public link or downloaded file does not establish reuse rights.")
     if local_mode():
         head.link_button("Cut a clip by hand", "/clip-editor/", type="tertiary", icon=":material/content_cut:")
     methods = ["Link", "Upload MP4", "Local path"]
@@ -1509,27 +1701,116 @@ def export_folder_picker():
     return folder
 
 
+def license_info_panel():
+    st.caption("A quick guide to finding footage you can edit and share.")
+    with st.container(border=True):
+        st.subheader("Can I use this video?")
+        st.markdown(
+            "**If you made it:** Upload your copy. Make sure you also have rights to any music or footage you added.\n\n"
+            "**If you found it online:** Check whether the source lets you download it, edit it, and post it where "
+            "you want. Check monetization separately. If you can't confirm those rights, share the source link.\n\n"
+            "**Need stock footage?** Go to **Create video > Discover**. Each stock result shows its license "
+            "and source. Keep the credits EZProp gives you."
+        )
+    st.subheader("What the buttons mean")
+    st.markdown(
+        "**Use this video** checks the audio track; it doesn't clear the rights.  \n"
+        "**Source link only** opens the original. EZProp doesn't offer the import shortcut for that result."
+    )
+    with st.expander("Stock licenses and how to give credit"):
+        st.markdown(
+            "- **Public domain or CC0:** Usually no copyright permission is needed. Check for third-party "
+            "material and separate rights, such as a person's likeness or use of a logo.\n"
+            "- **CC BY:** You can generally edit and share, including commercially, if you give the required "
+            "credit. Keep the creator, original link, license link, and a note of what changed.\n\n"
+            "Example: *Coastal Waves* by Alex Lee ([source](https://commons.wikimedia.org/)), "
+            "[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Trimmed and captioned. "
+            "Replace the example with the credit for your actual file. "
+            "[Wikimedia's reuse guide](https://commons.wikimedia.org/wiki/Commons:Reusing_content_outside_Wikimedia)"
+        )
+    with st.expander("Free footage from official libraries"):
+        st.markdown(
+            "Good places to start: [NASA](https://science.nasa.gov/svs/svs-help/), "
+            "[NASA JPL](https://www.jpl.nasa.gov/jpl-image-use-policy/), "
+            "[NOAA Ocean Exploration](https://oceanexplorer.noaa.gov/data/access/), and "
+            "[USGS](https://www.usgs.gov/products/multimedia-gallery). Use the original library download "
+            "and read the credit or rights note on the specific file. Some material belongs to someone else. "
+            "An official library's terms don't automatically apply to a copy hosted on YouTube."
+        )
+    with st.expander("Paid footage: AP and Reuters"):
+        st.markdown(
+            "- **[AP Newsroom](https://newsroom.ap.org/editorial-photos-videos/licenseterms):** Usually "
+            "editorial use (reporting or commentary). Check that your license covers the platform and edits "
+            "you want, and keep the required credit.\n"
+            "- **[Reuters Connect](https://www.reutersconnect.com/transactional-license-terms):** Check the "
+            "outlet, region, and time period in your order. Generally editorial and single-use unless agreed "
+            "otherwise. If trimming is allowed, keep the original meaning intact."
+        )
+    with st.expander("Special rules: ESA, Parliament, Yale, and the UN"):
+        st.markdown(
+            "- **[ESA](https://www.esa.int/terms-and-conditions/terms-and-conditions-for-images-and-videos):** "
+            "Education, editorial and information uses are generally allowed with on-screen or end-credit "
+            "attribution. Check the item's terms, third-party credits, and other uses separately.\n"
+            "- **[UK Parliament](https://www.parliament.uk/site-information/copyright-parliament/pru-licence-agreements/downloading--sharing-terms--conditions/):** "
+            "Use ParliamentLive's official download. Selecting excerpts and correcting color are allowed "
+            "under its terms; other edits are restricted. Commercial, professional, and campaign uses have extra rules.\n"
+            "- **[European Parliament](https://www.europarl.europa.eu/legal-notice/en):** Generally share eligible "
+            "material in full with source credit. Before cutting, check the "
+            "[audiovisual rules](https://www.europarl.europa.eu/website/multimedia-centre/en/about_us.html) for "
+            "the kind of footage you chose.\n"
+            "- **[Open Yale Courses](https://oyc.yale.edu/terms):** Most lectures allow noncommercial reuse "
+            "with credit. Share edits under the required same-license terms and check for excluded third-party material.\n"
+            "- **[UN Audiovisual Library of International Law](https://legal.un.org/avl/terms.html):** "
+            "Personal, noncommercial educational use only under its standard terms. Credit the library. "
+            "Do not redistribute or publish edits under those terms."
+        )
+    with st.expander("Which results don't have the import shortcut?"):
+        st.markdown(
+            "Health alerts, articles and YouTube copies are link-only. Individually reviewed files such as "
+            "the [FDA FASTER Act toolkit download](https://www.fda.gov/food/food-allergies/faster-act-social-media-toolkit) "
+            "have an **Import visual** button for Create video, with source credit and reuse notes. Keep medical context and "
+            "date intact, credit the source, and do not imply official endorsement. Other publishers with source links "
+            "without the one-click video import:\n\n"
+            "AP, Reuters, Fox News, Fox Business, ReasonTV, Al Jazeera English, CBN News, One America News "
+            "Network, Ligonier Ministries, American Battlefield Trust, Historic Royal Palaces, Movieclips, "
+            "Focus Features, Open Yale Courses, and the UN Audiovisual Library of International Law.\n\n"
+            "You can still upload an authorized copy you have. Seeing an import button on another result "
+            "doesn't mean the publisher granted permission."
+        )
+    st.caption(
+        "Check the source's current terms and any rights listed on the file. This guide does not grant "
+        "permission or replace legal advice."
+    )
+
+
 def how_it_works_panel():
     from picker_learning import MIN_PUBLIC, MIN_REVIEWS
 
-    page_head("How it works")
-    st.markdown("**EZProp turns long videos into short, captioned clips. You choose which ones to keep.**")
-    st.markdown("**Clip a recording:** Discover or Add video → Processing queue → Needs review → Approved → Export.\n\n"
-                "**Start from scratch:** Create video → Add scenes and narration → Preview → Download MP4.")
+    st.markdown("**Turn a recording into short clips or build a video from scratch. You control what gets exported.**")
     with st.container(key="guide-features", border=True):
-        st.subheader("What makes it useful", anchor=False)
+        st.subheader("Clip a recording", anchor=False)
         st.markdown(
-            "- **Find sources fast.** Discover surfaces news, videos, and movie scenes. Follow publishers to see them on Home.\n"
-            "- **Get picks from across the video.** The picker looks beyond the intro. On your PC, it can learn "
-            "from public clip lengths and the clips you approve or reject.\n"
-            "- **Get clips ready for short-form.** EZProp reframes around the speaker and adds timed subtitles. "
-            "Optional speaker colors help tell two voices apart.\n"
-            "- **Stay in control.** Edit suggested titles, post captions, and hashtags. Export one approved clip "
-            "or save a batch with optional SRTs and post copy on desktop."
+            "1. **Find or add a video.** Use Discover to find a source, or paste a link or upload an MP4 in Add video. "
+            "Choose clip length, framing and captions before you start.\n"
+            "2. **Review the picks.** Find finished clips in Needs review. Adjust framing, fix subtitle text, and "
+            "check the suggested title, caption and hashtags before approving.\n"
+            "3. **Export.** Download one or more approved clips, with optional subtitle files and post text. "
+            "If Buffer is set up, you can also send a clip as an unscheduled draft."
+        )
+    with st.container(border=True):
+        st.subheader("Create a video from scratch", anchor=False)
+        st.markdown(
+            "1. **Build your scenes.** Start from an idea or script. Import your own images or video, or search "
+            "for reusable visuals and check their credits.\n"
+            "2. **Edit the timeline.** Reorder scenes, trim footage, and choose transitions. Use Audio to add "
+            "music, sounds or a recording. Use Voice & captions to choose a narrator or import your own, "
+            "generate captions from imported voice, or add an SRT.\n"
+            "3. **Render and export.** Check the preview, then download the MP4, captions and credits, "
+            "or send the current render to Buffer as an unscheduled draft if connected."
         )
     with st.expander("How picker learning works", icon=":material/psychology:"):
         st.markdown(
-            "**Public research** compares clip lengths from public posts without downloading the videos. "
+            "**Public research** compares clip lengths and other patterns from public posts. "
             f"It needs at least {MIN_PUBLIC} usable samples from several publishers.\n\n"
             "**Your reviews** help the picker spot which lengths and openings you keep. "
             f"It needs at least {MIN_REVIEWS} eligible decisions, including three approvals and three rejections.\n\n"
@@ -1542,19 +1823,232 @@ def how_it_works_panel():
     st.button("Open Discover", key="guide-discover", on_click=set_page, args=("Find Content",))
 
 
+def privacy_notice_panel():
+    st.caption("What stays on your device, what goes online, and what you control.")
+    with st.container(border=True):
+        st.subheader("What stays local", anchor=False)
+        st.markdown(
+            "On desktop, your projects, imported video, audio and images, clips, transcripts, and review decisions "
+            "stay on your PC with default local processing. In Create video, this includes scene images, "
+            "voiceovers, music, sound effects and microphone recordings. Uploads are held locally while you "
+            "edit, and preview rendering uses temporary files on your PC. Download exports you want to keep. "
+            "Your reviews can help rank future clips locally. "
+            "If you use a hosted EZProp workspace instead, your workspace and uploads are stored on that server."
+        )
+    st.subheader("When EZProp goes online", anchor=False)
+    st.markdown(
+        "- **Discover and link imports:** EZProp contacts public sources to find or fetch the content you request. "
+        "Public research and setup downloads may also use the internet.\n"
+        "- **Optional hosted processing:** If configured, the provider receives the audio for transcription "
+        "or the transcript needed for ranking.\n"
+        "- **Buffer:** Only when you choose to send a draft, EZProp sends the selected video and post text to "
+        "Buffer. A draft does not publish or schedule the post."
+    )
+    st.subheader("Shared research is your choice", anchor=False)
+    st.markdown(
+        "**Use shared research** is on by default where available. It reads approved patterns without sending yours. "
+        "**Contribute public research** is off by default. Contributions send only public clip facts, such as "
+        "platform, approximate length and view range, when you click **Share clip info** or separately turn on "
+        "**Auto-share**. Turning off contribution stops future sharing; it does not recall earlier submissions. "
+        "Contributions do not include your searches, projects, clips, transcripts, reviews, or credentials."
+    )
+    if local_mode():
+        st.button("Open privacy controls in Settings", key="privacy-settings", on_click=set_page, args=("Settings",))
+
+
+def about_panel():
+    page_head("About EZProp")
+    tab = st.radio("About EZProp sections", ABOUT_TABS, horizontal=True,
+                   label_visibility="collapsed", key="about-tab")
+    if tab == "How it works":
+        how_it_works_panel()
+    elif tab == "License Info":
+        license_info_panel()
+    elif tab == "Privacy Notice":
+        privacy_notice_panel()
+    else:
+        notes = Path(__file__).resolve().parents[1] / "docs" / "patch-notes.md"
+        if notes.is_file():
+            st.markdown(notes.read_text(encoding="utf-8"))
+        else:
+            st.info("No patch notes are included in this build.")
+
+
+def open_buffer_settings():
+    set_page("Settings")
+    st.session_state["buffer_open"] = True
+
+
 def open_picker_settings():
     set_page("Settings")
     st.session_state["settings_open_picker"] = True
 
 
+def clear_buffer_destinations():
+    for key in ("buffer_profile", "buffer_opts", "buffer_orgs", "buffer-org", "buffer_credentials_digest"):
+        st.session_state.pop(key, None)
+
+
+def active_buffer_credentials():
+    method = st.session_state.get("buffer_method")
+    if method == "key":
+        return "key", st.session_state.get("buffer_session_key")
+    if method == "signin":
+        return "signin", buffer_connection.token_for(st.context.cookies.get(buffer_connection.COOKIE))
+    return method, None
+
+
+def buffer_digest(method, token):
+    return hashlib.sha256(f"{method}:{token}".encode()).digest()
+
+
+def linked_buffer():
+    if not local_mode():
+        return None
+    method, token = active_buffer_credentials()
+    if not method:
+        return Buffer.configured()
+    profile = st.session_state.get("buffer_profile")
+    if token and profile and st.session_state.get("buffer_credentials_digest") == buffer_digest(method, token):
+        organization, channels, notifications = profile
+        return Buffer(token, organization, channels, notification=notifications)
+    return None
+
+
+def buffer_settings():
+    with st.expander("Buffer draft export", expanded=bool(st.session_state.get("buffer_open"))):
+        st.caption("Send drafts to YouTube Shorts, Instagram Reels or Facebook Page Reels. Nothing is published.")
+        cookie = st.context.cookies.get(buffer_connection.COOKIE)
+        cfg = buffer_connection.config()
+        signin, manual = st.columns(2)
+        with signin:
+            st.markdown("**Connect Buffer**")
+            st.caption("Sign in on Buffer and approve access. No API key needed.")
+            if cfg:
+                st.link_button("Connect Buffer", cfg[1] + "/buffer/connect")
+            else:
+                st.button("Connect Buffer", key="buffer-signin-unavailable", disabled=True)
+                st.caption("Sign-in needs a secure address configured for this installation.")
+        with manual:
+            st.markdown("**Enter an API key**")
+            st.caption("Use a key from your own [Buffer API settings](https://publish.buffer.com/settings/api). "
+                       "EZProp keeps this key in memory for this tab's session only.")
+            with st.form("buffer-manual-key", clear_on_submit=True):
+                key = st.text_input("Buffer API key", type="password", max_chars=2048)
+                save_key = st.form_submit_button("Use API key")
+            if save_key:
+                st.session_state["buffer_open"] = True
+                key = key.strip()
+                if not key or any(char.isspace() for char in key) or not key.isascii():
+                    st.error("Enter your Buffer API key as one line without spaces.")
+                else:
+                    try:
+                        organizations = Buffer.list_organizations(key)
+                        if not organizations:
+                            st.error("No Buffer workspaces were found for this key.")
+                        else:
+                            clear_buffer_destinations()
+                            buffer_connection.forget(cookie)
+                            st.session_state["buffer_session_key"] = key
+                            st.session_state["buffer_method"] = "key"
+                            st.session_state["buffer_credentials_digest"] = buffer_digest("key", key)
+                            st.session_state["buffer_orgs"] = organizations
+                            st.success("API key accepted. Choose your workspace and channels below.")
+                    except Exception:
+                        st.error("Could not verify that key. Check the key and its account:read permission.")
+        method, token = active_buffer_credentials()
+        if not method:
+            if Buffer.configured():
+                st.caption("Using the personal Buffer key configured for this installation.")
+            return
+        if method == "disconnected":
+            return
+        st.caption("Active method: " + ("Buffer sign-in" if method == "signin" else "API key for this tab"))
+        if st.button("Disconnect Buffer", key="buffer-forget"):
+            buffer_connection.forget(cookie)
+            st.session_state.pop("buffer_session_key", None)
+            st.session_state["buffer_method"] = "disconnected"
+            clear_buffer_destinations()
+            st.session_state["buffer_open"] = True
+            st.rerun()
+        if not token:
+            st.info("Your Buffer session has ended. Choose either connection option above.")
+            return
+        digest = buffer_digest(method, token)
+        if st.session_state.get("buffer_credentials_digest") != digest:
+            clear_buffer_destinations()
+            st.session_state["buffer_credentials_digest"] = digest
+        buffer_destination_settings(token)
+
+
+def buffer_destination_settings(token):
+    if st.button("Load my Buffer channels", key="buffer-load"):
+        try:
+            st.session_state["buffer_orgs"] = Buffer.list_organizations(token)
+        except Exception:
+            st.error("Could not read your Buffer workspaces. Reconnect and try again.")
+    orgs = dict(st.session_state.get("buffer_orgs", ()))
+    if not orgs:
+        return
+    org = st.selectbox("Buffer workspace", orgs, format_func=orgs.__getitem__, key="buffer-org")
+    if st.button("Show channels", key="buffer-channels"):
+        try:
+            st.session_state["buffer_opts"] = (org, Buffer.list_channels(token, org))
+        except Exception:
+            st.error("Could not read connected channels in that workspace.")
+    selected_org, choices = st.session_state.get("buffer_opts", (None, ()))
+    if selected_org != org:
+        return
+    selection = {}
+    for svc in ("youtube", "instagram", "facebook"):
+        options = {key: name for key, service, name in choices if service == svc}
+        if options:
+            selected = st.selectbox(DESTINATIONS[svc], ("", *options),
+                                    format_func=lambda key, opts=options: opts.get(key, "Do not connect"),
+                                    key=f"buffer-channel-{org}-{svc}")
+            if selected:
+                selection[svc] = selected
+    reminders = ("instagram",) if "instagram" in selection and st.checkbox(
+        "Instagram is a personal account (finish posting in Instagram)", key="buffer-ig-reminder",
+    ) else ()
+    if st.button("Save Buffer destinations", disabled=not selection):
+        st.session_state["buffer_profile"] = org, selection, reminders
+        st.success("Destinations saved for this EZProp tab. Nothing was sent.")
+
+
+def updates_panel():
+    with st.container(border=True):
+        text, action = st.columns([3, 2], vertical_alignment="center")
+        text.markdown("**EZProp updates**")
+        text.caption("Checks GitHub for signed releases. Updates restart EZProp only when the queue is idle.")
+        if action.button("Check for updates", icon=":material/system_update_alt:",
+                         key="check-for-updates", width="stretch"):
+            with st.spinner("Checking for signed updates…"):
+                result = update_control.check_and_restart()
+            st.session_state["ezprop-update-result"] = result
+        result = st.session_state.get("ezprop-update-result")
+        if result:
+            status, message = result
+            display = {"current": st.success, "busy": st.warning, "error": st.error}
+            display.get(status, st.info)(message)
+
+
 def settings_panel(projects, defaults):
     open_picker = st.session_state.get("settings_open_picker", False)
     page_head("Settings").caption("Changes save automatically", width="content")
+    if local_mode():
+        buffer_settings()
 
     if local_mode():
         def save_research_library():
             use_library = st.session_state["research_library_enabled"]
             update_defaults({"research_library_enabled": use_library})
+            if not use_library:
+                from research_library import configure_auto_share
+                try:
+                    configure_auto_share(projects=DATA)
+                except OSError:
+                    logging.warning("Could not reset research auto-share settings.")
             if use_library and shorts_research_active():
                 import sqlite3
                 from research_library import archive_posts
@@ -1565,13 +2059,19 @@ def settings_panel(projects, defaults):
                     logging.warning("Existing public observations could not initialize the research archive.")
         with st.expander("General", icon=":material/settings:", expanded=not open_picker):
             st.toggle(
-                "Research library", value=defaults.get("research_library_enabled", False),
+                "Use shared research", value=defaults.get("read_shared_research", True) is not False,
+                key="read_shared_research",
+                on_change=lambda: update_defaults({"read_shared_research": st.session_state["read_shared_research"]}),
+                help="Reads trusted shared research to help pick clip lengths when local evidence is thin. "
+                     "This doesn't send any data or require contributions.",
+            )
+            st.toggle(
+                "Contribute public research", value=defaults.get("research_library_enabled", False) is True,
                 key="research_library_enabled", on_change=save_research_library,
                 help="Saves up to 180 days of public clip patterns: platform, clip fingerprint, days, rounded "
-                     "length, and if available a view-count band. Lets you use trusted shared research. "
-                     "It never records your searches, private projects, clips, transcripts, reviews, "
-                     "CSV imports, account details, or credentials. Nothing is uploaded automatically. "
-                     "Turning this off pauses archiving and use of shared bundles without deleting saved data.",
+                     "length, and a view-count band when available. Never includes your searches, projects, "
+                     "clips, transcripts, reviews, CSV imports, account details, or credentials. "
+                     "Nothing is uploaded automatically unless you separately enable Auto-share in Discover. Use Share clip info to send once.",
             )
 
     def change_cleanup():
@@ -1613,13 +2113,30 @@ def settings_panel(projects, defaults):
                 origin = "shared public samples" if profile.shared_reference else "local public samples"
                 st.caption(f"{profile.public_count} usable {origin}. {public} "
                            f"{profile.review_count} recent decisions. {feedback}")
-    with st.expander("Rejected clip cleanup", icon=":material/delete:"):
+    with st.expander("Trash and rejected clip cleanup", icon=":material/delete:"):
         st.toggle(
             "Automatically move older rejected clips to Trash",
             value=defaults.get("auto_clean_rejected", False),
-            help="When more than 50 clips are rejected, move the 10 oldest to recoverable Trash.",
+            help="When more than 50 clips are rejected, move the 10 oldest to recoverable Trash. "
+                 "The separate 14-day setting controls permanent deletion.",
             key="auto_clean_rejected", on_change=change_cleanup,
         )
+        if local_mode():
+            st.toggle(
+                "Permanently delete Trash after 14 days",
+                value=defaults.get(TRASH_RETENTION_OPTION) is True,
+                key=TRASH_RETENTION_OPTION,
+                help="Off by default. When enabled, EZProp permanently removes videos and clips after "
+                     "14 days in Trash while EZProp is open and idle. Restore items before they expire. "
+                     "Older Trash items without a deletion date get 14 days from their first cleanup check. "
+                     "Turning it on may immediately remove items already past 14 days. Existing exports and remote drafts are not affected.",
+                on_change=lambda: update_defaults({
+                    TRASH_RETENTION_OPTION: st.session_state[TRASH_RETENTION_OPTION],
+                }),
+            )
+
+    if local_mode() and os.name == "nt":
+        updates_panel()
 
 
 def show_clip_context(clip):
@@ -1716,7 +2233,8 @@ def export_panels(framing, key):
 
 def show_export_preview(work, aspect, guide):
     subtitles = work / "clip.srt"
-    width = {"Vertical (9:16)": 215, "Landscape (16:9)": 560, "Square (1:1)": 360}[aspect]
+    x, y = ASPECT_RATIOS[aspect]
+    width = min(560, round(380 * x / y))
     insets = safe_insets(aspect, guide)
     rule = "inset:" + " ".join(f"{value}%" for value in insets) if insets else "display:none"
     unit_x, unit_y = ASPECT_RATIOS[aspect]
@@ -1729,13 +2247,65 @@ def show_export_preview(work, aspect, guide):
         st.caption("Guide only. Keep important text and faces inside the box. Platform overlays vary; the box is never exported.")
 
 
+def clip_export_buffer_panel(project, clip, work, caption_mode):
+    if not local_mode():
+        return
+    with st.expander("Send to Buffer"):
+        buffer = linked_buffer()
+        choices = [name for name in ("youtube", "instagram", "facebook") if buffer and buffer.channels.get(name)]
+        if not choices:
+            st.caption("Set up Buffer and choose a destination to send an unscheduled draft.")
+            if st.button("Open Buffer settings", key="export-buffer-settings"):
+                reset_export_dialog()
+                open_buffer_settings()
+                st.rerun()
+            return
+        st.caption("Sends this export and the clip's saved post caption as a draft. Nothing is scheduled or published.")
+        if caption_mode == "Separate SRT":
+            st.caption("Separate SRT files are not sent. Choose Burned in to include captions in the video.")
+        if work is None:
+            st.info("Generate a preview with the settings above to send that exact version.")
+            st.button("Send one draft to Buffer", key="export-buffer-needs-preview", disabled=True)
+            return
+        key = f"export-buffer-{work.name}"
+        target = st.selectbox("Buffer destination", choices, format_func=DESTINATIONS.__getitem__, key=f"{key}-target")
+        permission = st.checkbox("I have permission to send this clip to Buffer.", key=f"{key}-approved")
+        draft_key = f"{clip['id']}/{target}"
+        draft = read_review(project)["drafts"].get(draft_key, {"status": "Pending"})
+        if st.button("Send one draft to Buffer", key=f"{key}-send",
+                     disabled=not permission or draft["status"] not in RETRYABLE):
+            try:
+                with st.spinner("Sending this export to Buffer..."):
+                    submit_exported_draft(project, clip["id"], target, work / "clip.mp4", buffer,
+                                          approved=permission)
+            except ValueError as error:
+                st.error(str(error))
+            except Exception:
+                st.error("Buffer could not confirm this request. Check Buffer Drafts before retrying.")
+            else:
+                draft = read_review(project)["drafts"].get(draft_key, {"status": "Pending"})
+        status = draft["status"]
+        if status == "Draft created":
+            st.success("Unscheduled draft already in Buffer for this clip and platform.")
+        elif status in {"Submitting", "Check Buffer"}:
+            st.warning("Check Buffer Drafts before sending this clip again.")
+        elif status == "Failed":
+            st.warning("A previous attempt failed. Check the connection and video format before retrying.")
+
+
 @st.dialog("Export MP4", width="medium", on_dismiss=reset_export_dialog)
 def export_dialog(project, metadata, clip):
     settings = project_settings(project)[1]
     st.html(f'<p class="export-name">{escape(source_name(metadata))}</p>')
-    layout, captions = st.columns(2)
-    aspect = layout.selectbox("Aspect ratio", ASPECT_RATIOS)
-    caption_mode = captions.selectbox("Captions", CAPTION_MODES, index=0 if settings.captions else 2)
+    layout, size = st.columns(2)
+    aspect = layout.selectbox("Aspect ratio", tuple(ASPECT_RATIOS),
+                              index=tuple(ASPECT_RATIOS).index(settings.aspect), help=ASPECT_RATIO_HELP)
+    resolution = size.selectbox(
+        "Resolution", tuple(RESOLUTIONS), index=tuple(RESOLUTIONS).index(settings.resolution),
+        format_func=lambda value: resolution_label(aspect, value),
+        help=RESOLUTION_HELP + "\n\nApplies to this preview, the saved MP4, and drafts sent from this export.",
+    )
+    caption_mode = st.selectbox("Captions", CAPTION_MODES, index=0 if settings.captions else 2)
     framing_options = (*SOURCE_FRAMINGS, *MANUAL_FRAMINGS)
     framing = st.selectbox("Framing", framing_options,
                            index=framing_options.index(settings.framing) if settings.framing in framing_options else 0)
@@ -1755,7 +2325,7 @@ def export_dialog(project, metadata, clip):
         reset_export_dialog()
         st.error("Saved subtitle corrections could not be read. Choose None to export without subtitles.")
         return
-    options = (project, clip["id"], clip["start"], clip["end"], aspect, caption_mode, framing, margin,
+    options = (project, clip["id"], clip["start"], clip["end"], aspect, resolution, caption_mode, framing, margin,
                settings, panels, captions_revision)
     preview = st.session_state.get("export_preview")
     if preview and preview[0] != options:
@@ -1770,7 +2340,8 @@ def export_dialog(project, metadata, clip):
         temp = tempfile.TemporaryDirectory(prefix="ezprop-export-")
         try:
             with st.spinner("Rendering preview…" if show_preview else "Rendering MP4…"):
-                prepare_export(project, clip, Path(temp.name), aspect, caption_mode, framing, margin, panels=panels)
+                prepare_export(project, clip, Path(temp.name), aspect, caption_mode, framing, margin,
+                               panels=panels, resolution=resolution)
         except ValueError as error:
             temp.cleanup()
             st.error(str(error))
@@ -1786,7 +2357,7 @@ def export_dialog(project, metadata, clip):
         work = Path(preview[1].name)
         if save:
             try:
-                stem = export_stem(source_name(metadata), clip["id"], clip["start"], aspect)
+                stem = export_stem(source_name(metadata), clip["id"], clip["start"], aspect, resolution)
                 st.session_state["export_saved_files"] = save_export(
                     project, clip["id"], work, folder, stem, expected_subtitles=captions_revision,
                 )
@@ -1802,12 +2373,44 @@ def export_dialog(project, metadata, clip):
                 os.startfile(paths[0].parent)
             except OSError:
                 st.error("Could not open the export folder.")
+    clip_export_buffer_panel(project, clip, work if preview else None, caption_mode)
     if preview:
         show_export_preview(work, aspect, guide)
 
 
+def silent_clip_voiceover(clip, video, key):
+    if not clip.get("visual_only"):
+        return
+    st.caption("Picked from a visual moment. No transcript was used.")
+    if not (local_mode() and os.name == "nt" and clip.get("can_voiceover") and video.is_file()):
+        return
+    with st.expander("Add a local voiceover"):
+        st.caption("Type your own narration. EZProp keeps the original clip and creates a separate MP4.")
+        script = st.text_area("Voiceover script", key=f"silent-script-{key}", max_chars=340)
+        result_key = "silent-voiceover-preview"
+        if st.button("Generate voiceover", key=f"silent-voiceover-{key}", disabled=not script.strip()):
+            from silent_clip import render_voiceover
+            from update_control import protect_work
+            try:
+                with st.spinner("Generating your voiceover on this PC…"):
+                    data = protect_work(render_voiceover)(video, script)
+                token = (key, video.stat().st_mtime_ns, script.strip())
+                st.session_state[result_key] = (token, data)
+            except ValueError as exc:
+                st.error(str(exc))
+            except (RuntimeError, OSError, subprocess.SubprocessError):
+                st.error("Could not create a voiceover. Check the local Windows voice and clip.")
+        previous = st.session_state.get(result_key)
+        if previous and previous[0] == (key, video.stat().st_mtime_ns, script.strip()):
+            st.video(previous[1])
+            st.download_button("Download voiceover MP4", previous[1], file_name=f"clip-{clip['id']}-voiceover.mp4",
+                               mime="video/mp4", key=f"silent-download-{key}")
+
+
 def clip_actions(project, metadata, clip, saved, decision, video, key, allow_export, trends, *, stale_subtitles=False):
     """Show the copy and controls for a clip's current decision. Return the chosen decision, caption, and edited fields."""
+    if decision in {"Waiting", "Approved"}:
+        silent_clip_voiceover(clip, video, key)
     if discovery := clip.get("discovery"):
         with st.expander("Source and context"):
             st.link_button("Watch recording", discovery["source_url"], type="tertiary", icon=":material/play_circle:")
@@ -2116,8 +2719,8 @@ def clips_panel(projects, page):
 
 def queue_panel(project, picks):
     rows = queue(project, picks)
-    buffer = Buffer.configured() if local_mode() else None
-    draft_mode = bool(buffer) and st.toggle("Enable Buffer test drafts", value=False)
+    buffer = linked_buffer()
+    draft_mode = bool(buffer) and st.toggle("Enable Buffer draft export", value=False)
     st.caption("Buffer drafts only" if draft_mode else "Dry run · local queue preview")
     if not rows:
         st.info("Approve a clip and select at least one destination to add it to the queue.")
@@ -2140,11 +2743,18 @@ def queue_panel(project, picks):
         if draft.get("message") or draft["status"] == "Submitting":
             message = draft.get("message", "Check the test channel for an interrupted attempt.")
             st.caption(f"{row['label']} · {DESTINATIONS[row['destination']]} · {message}")
-    can_submit = any(row["draft"]["status"] in RETRYABLE for row in rows)
-    if st.button("Create or retry Buffer drafts", type="primary", disabled=not can_submit):
-        with st.status("Checking connected test channels") as status:
+    ready = {row["key"]: row for row in rows if row["draft"]["status"] in RETRYABLE
+             and row["destination"] in buffer.channels and row["file"].is_file()}
+    if not ready:
+        st.info("No new drafts are ready. Check the selected channels or render an approved clip first.")
+        return
+    target = st.selectbox("Clip and destination for this draft", tuple(ready),
+                          format_func=lambda key: f"{ready[key]['label']} / {DESTINATIONS[ready[key]['destination']]}")
+    st.caption("This sends the selected MP4 and caption to Buffer. It does not schedule or publish the video.")
+    if st.button("Send one draft to Buffer", type="primary"):
+        with st.status("Checking the selected Buffer channel") as status:
             try:
-                submit_drafts(project, picks, buffer, lambda message: status.update(label=message))
+                submit_drafts(project, picks, buffer, lambda message: status.update(label=message), only={target})
             except Exception as error:
                 status.update(label="Buffer request failed", state="error")
                 st.error(str(error))
@@ -2154,6 +2764,9 @@ def queue_panel(project, picks):
 
 def review_exports(project, job):
     picks = saved_picks(project)
+    if picks:
+        decisions = read_review(project)["clips"]
+        picks = [clip for clip in picks if review_decision(decisions.get(str(clip["id"]), {})) != "Purged"]
     _, export = project_settings(project)
     if job and (queued_export := json.loads(job["payload"]).get("export")) is not None:
         export = ExportSettings.from_saved(queued_export)
@@ -2276,6 +2889,21 @@ def review_page(project, metadata):
         queue_panel(project, picks)
 
 
+if local_mode() and (buffer_result := st.query_params.get("buffer")) in {"connected", "not_connected"}:
+    del st.query_params["buffer"]
+    st.session_state["page"] = "Settings"
+    st.session_state["buffer_open"] = True
+    if buffer_result == "connected" and buffer_connection.token_for(st.context.cookies.get(buffer_connection.COOKIE)):
+        clear_buffer_destinations()
+        st.session_state.pop("buffer_session_key", None)
+        st.session_state["buffer_method"] = "signin"
+        st.toast("Buffer authorized. Load your channels to finish setup.")
+    else:
+        st.warning("Buffer was not connected. Try again from Settings.")
+
+if route_url := st.session_state.pop("route-video-link", None):
+    route_story_link(route_url)
+
 project = DATA / st.session_state.get("source_selection", "")
 page = st.session_state.get("page", "Home")
 if page == "Review" and project not in projects:
@@ -2287,7 +2915,7 @@ with st.sidebar, st.container(key="studio-navigation"):
     st.session_state["waiting_clip_count"] = len(waiting_rows)
     counts = {"Queue": len(active), "Waiting": len(waiting_rows)}
     for group, links in (
-        ("Start here", (
+        ("", (
             ("Home", ":material/home:", "Home"),
             ("Discover", ":material/explore:", "Find Content"),
             ("Add video", ":material/add_circle:", "Add Source"),
@@ -2303,7 +2931,7 @@ with st.sidebar, st.container(key="studio-navigation"):
             ("Rejected", ":material/block:", "Rejected"),
         )),
         ("", (
-            ("How it works", ":material/help_outline:", "How it works"),
+            ("About EZProp", ":material/help_outline:", "About EZProp"),
             ("Settings", ":material/settings:", "Settings"),
         )),
     ):
@@ -2336,7 +2964,7 @@ with st.container(key=f"page-{PAGES[page][0]}"):
         if local_mode() and os.name == "nt":
             from video_creator_panel import creator_panel
             page_head("Create video")
-            creator_panel()
+            creator_panel(buffer=linked_buffer(), open_buffer_settings=open_buffer_settings)
         else:
             empty_state("Create video is local only", "Open EZProp on a Windows PC to try it.")
     elif page == "Saved":
@@ -2347,7 +2975,7 @@ with st.container(key=f"page-{PAGES[page][0]}"):
         review_page(project, projects[project])
     elif page == "Settings":
         settings_panel(projects, defaults)
-    elif page == "How it works":
-        how_it_works_panel()
+    elif page == "About EZProp":
+        about_panel()
     else:
         clips_panel(projects, page)

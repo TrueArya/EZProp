@@ -17,6 +17,10 @@ from speaker_framing import Framing
 
 
 class RankingTest(unittest.TestCase):
+    def setUp(self):
+        # These mocked model tests exercise the explicit model-ranking path, not the beta default.
+        self.enterContext(patch.dict(os.environ, {"RANKING_PROVIDER": "ollama"}))
+
     def test_ollama_retries_incomplete_json_with_a_larger_budget(self):
         incomplete = Mock()
         incomplete.json.return_value = {"message": {"content": '{"picks": [{"copy": "cut off'}}

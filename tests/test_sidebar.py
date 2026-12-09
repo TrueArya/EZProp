@@ -11,7 +11,7 @@ from starlette.requests import Request
 from streamlit import cache_data, cache_resource
 from streamlit.testing.v1 import AppTest
 
-from feeds import Story
+from feeds import HEALTH_TOPIC, Story
 from jobs import claim_job, configure_import, enqueue, list_jobs, restore_source, retry_job, run_job, trash_source, trashed_sources
 from pipeline import ExportSettings, clip_file, read_json, write_json
 from publishing import clean_rejected, read_review, review_decision, save_review
@@ -37,6 +37,7 @@ class SidebarTest(unittest.TestCase):
         )))
         self.enterContext(patch("feeds.collect_followed_feeds", return_value=([], [])))
         self.enterContext(patch("feeds.add_engagement_counts", return_value={}))
+        self.enterContext(patch("link_audio._json_command", return_value={}))
         cache_data.clear()
         cache_resource.clear()
 
@@ -75,12 +76,132 @@ class SidebarTest(unittest.TestCase):
             "project": project.name, "clip": "clip-01.mp4",
         }, "query_string": b"download=1" if download else b""}))
 
+    def test_buffer_has_visible_signin_and_session_api_key(self):
+        app = self.app()
+        self.click(app, "Settings", sidebar=True)
+        self.assertTrue(app.button(key="buffer-signin-unavailable").disabled)
+        field = next(x for x in app.text_input if x.label == "Buffer API key")
+        self.assertEqual(field.proto.type, field.proto.PASSWORD)
+        field.set_value("invalid input")
+        self.click(app, "Use API key")
+        self.assertTrue(any("without spaces" in item.value for item in app.error))
+        with (patch("buffer_connection.config", return_value=("test", "https://localhost:5443")),
+              patch("publishing.Buffer.list_organizations", return_value=[("test-org", "Test workspace")]) as orgs,
+              patch("publishing.Buffer.list_channels", return_value=[("test-id", "youtube", "Test channel")]) as channels):
+            app.run()
+            link = next(el for el in app.get("link_button") if el.proto.label == "Connect Buffer")
+            self.assertEqual(link.proto.url, "https://localhost:5443/buffer/connect")
+            next(x for x in app.text_input if x.label == "Buffer API key").set_value("synthetic-buffer-key")
+            self.click(app, "Use API key")
+            orgs.assert_called_once_with("synthetic-buffer-key")
+            self.click(app, "Show channels")
+            channels.assert_called_once_with("synthetic-buffer-key", "test-org")
+            app.selectbox(key="buffer-channel-test-org-youtube").set_value("test-id").run()
+            self.click(app, "Save Buffer destinations")
+            self.assertEqual(app.session_state["buffer_profile"], ("test-org", {"youtube": "test-id"}, ()))
+            self.click(app, "Disconnect Buffer")
+            self.assertNotIn("buffer_session_key", app.session_state)
+            self.assertNotIn("buffer_profile", app.session_state)
+
+
+    @unittest.skipUnless(os.name == "nt", "File-save UI is Windows-only")
+    def test_approved_export_sends_exact_preview_to_buffer_only_after_permission(self):
+        from unittest.mock import Mock
+        project = self.source("a")
+        save_review(project, 1, "Approved", "Saved post caption")
+        def encode(_project, _clip, work, *_args, **_kwargs):
+            (work / "clip.mp4").write_bytes(b"custom export")
+        buffer = Mock()
+        buffer.channels = {"youtube": "yt"}
+        buffer.connected_channels.return_value = buffer.channels
+        buffer.upload.side_effect = lambda p: "asset" if p.read_bytes() == b"custom export" else self.fail("Wrong MP4")
+        buffer.draft.return_value = "synthetic-draft"
+        with patch("publishing.Buffer.configured", return_value=buffer), patch("clip_export.prepare_export", side_effect=encode):
+            app = self.app()
+            self.click(app, "Approved", sidebar=True)
+            self.click(app, "Export MP4")
+            self.assertIn("Send to Buffer", [w.label for w in app.expander])
+            self.assertTrue(app.button(key="export-buffer-needs-preview").disabled)
+            self.click(app, "Generate preview")
+            send = lambda: next(w for w in app.button if w.label == "Send one draft to Buffer")
+            self.assertTrue(send().disabled)
+            buffer.upload.assert_not_called()
+            next(w for w in app.checkbox if w.label == "I have permission to send this clip to Buffer.").check().run()
+            self.click(app, "Send one draft to Buffer")
+            buffer.draft.assert_called_once_with("yt", "youtube", "Saved post caption", "asset")
+            self.assertEqual(read_review(project)["drafts"]["1/youtube"]["id"], "synthetic-draft")
+            self.assertTrue(any("Unscheduled draft" in w.value for w in app.success))
+            self.click(app, "Export MP4")
+            self.click(app, "Generate preview")
+            self.assertTrue(send().disabled)
+
+    @unittest.skipUnless(os.name == "nt", "File-save UI is Windows-only")
+    def test_format_tips_are_visible_in_all_output_menus(self):
+        from pipeline import ASPECT_RATIO_HELP, RESOLUTION_HELP
+        def expect_tips(app):
+            by_label = {item.label: item.proto.help for item in app.selectbox}
+            self.assertEqual(by_label["Aspect ratio"], ASPECT_RATIO_HELP)
+            self.assertTrue(by_label["Resolution"].startswith(RESOLUTION_HELP))
+
+        project = self.source("a")
+        save_review(project, 1, "Approved", "Test")
+        app = self.app()
+        for page in ("Add video", "Settings", "Create video"):
+            with self.subTest(page=page):
+                self.click(app, page, sidebar=True)
+                expect_tips(app)
+        self.click(app, "Approved", sidebar=True)
+        self.click(app, "Export MP4")
+        expect_tips(app)
+
+    @unittest.skipUnless(os.name == "nt", "Windows update UI")
+    def test_update_button_states(self):
+        app = self.app()
+        self.click(app, "Settings", sidebar=True)
+        control = app.button(key="check-for-updates")
+        self.assertEqual(control.label, "Check for updates")
+        for result, banner in (
+            (("current", "Up to date!"), "success"),
+            (("busy", "Check running jobs and queues and retry"), "warning"),
+            (("restarting", "Restarting EZProp to install it…"), "info"),
+        ):
+            with self.subTest(status=result[0]), patch("update_control.check_and_restart", return_value=result):
+                self.click(app, "Check for updates")
+                self.assertTrue(any(item.value == result[1] for item in getattr(app, banner)))
+
+    def test_public_patch_notes_tab(self):
+        app = self.app()
+        self.click(app, "About EZProp", sidebar=True)
+        app.radio(key="about-tab").set_value("Patch Notes").run()
+        self.assertFalse(app.exception)
+        self.assertTrue(any("This branch is for testing" in item.value for item in app.markdown))
+
+    @unittest.skipUnless(os.name == "nt", "Windows voice tool")
+    def test_silent_voiceover_is_a_separate_opt_in_download(self):
+        project = self.source("a")
+        picks=read_json(project/"picks.json")
+        picks[0].update(visual_only=True, can_voiceover=True)
+        write_json(project/"picks.json",picks)
+        app=self.app()
+        self.click(app,"Needs review",sidebar=True)
+        self.assertTrue(any("No transcript was used" in item.value for item in app.caption))
+        self.assertTrue(any(button.label=="Generate voiceover" and button.disabled for button in app.button))
+        next(box for box in app.text_area if box.label=="Voiceover script").set_value("A quiet scene.").run()
+        with patch("silent_clip.render_voiceover",return_value=b"derivative") as render:
+            self.click(app,"Generate voiceover")
+            render.assert_called_once_with(clip_file(project,1),"A quiet scene.")
+        self.assertTrue(any(item.proto.label=="Download voiceover MP4" for item in app.get("download_button")))
+        self.assertEqual(clip_file(project,1).read_bytes(),b"Rendered clip")
+
     def test_every_sidebar_destination_opens_without_error(self):
         app=AppTest.from_file(str(APP),default_timeout=12).run()
+        self.assertEqual("Home",app.sidebar.button[0].label)
+        headings=[item.proto.body for item in app.sidebar.get("html") if "nav-heading" in item.proto.body]
+        self.assertEqual(headings,['<div class="nav-heading">Videos</div>','<div class="nav-heading">Clips</div>'])
         for label,target in (
             ("Discover","Find Content"),("Add video","Add Source"),("Create video","Create video"),
             ("Saved videos","Saved"),("Processing queue","Queue"),("Needs review","Waiting"),
-            ("Approved","Approved"),("Rejected","Rejected"),("How it works","How it works"),
+            ("Approved","Approved"),("Rejected","Rejected"),("About EZProp","About EZProp"),
             ("Settings","Settings"),("Home","Home"),
         ):
             with self.subTest(page=label):
@@ -92,12 +213,17 @@ class SidebarTest(unittest.TestCase):
                     self.assertTrue(app.title)
                 self.assertFalse(app.error)
 
-    def test_research_library_is_off_by_default_and_toggle_persists(self):
-        from research_library import archive_path
+    def test_shared_reads_default_on_and_contribution_default_off(self):
+        from research_library import archive_path, encode, today
+        snapshot = self.root / "synced-snapshot.json"
+        day = today()
+        snapshot.write_bytes(encode([("PeerTube", "a"*32, day, day, 35, 2)]))
+        self.enterContext(patch.dict(os.environ, {"EZPROP_RESEARCH_LIBRARY_FILE":str(snapshot)}))
         app = self.app()
         self.click(app, "Settings", sidebar=True)
         toggle = app.toggle(key="research_library_enabled")
         self.assertFalse(toggle.value)
+        self.assertTrue(app.toggle(key="read_shared_research").value)
         self.assertIn("Nothing is uploaded automatically", toggle.proto.help)
         self.assertTrue(any(item.label == "General" for item in app.expander))
         toggle.set_value(True).run()
@@ -111,8 +237,89 @@ class SidebarTest(unittest.TestCase):
         self.assertFalse(read_json(self.settings)["research_library_enabled"])
         self.click(app, "Discover", sidebar=True)
         app.radio(key="discover-browse").set_value("Research library").run()
-        self.assertTrue(any("Research library is off" in item.value for item in app.info))
+        self.assertTrue(app.button(key="research-bundle-import").disabled)
+        self.assertTrue(any("Contributions are off" in item.value for item in app.caption))
+        self.assertEqual(next(metric.value for metric in app.metric if metric.label=="Clips in shared research"),"1")
+        self.assertTrue(any("full shared folder" in item.value for item in app.caption))
         self.assertFalse(archive_path().exists())
+        self.click(app, "Settings", sidebar=True)
+        app.toggle(key="read_shared_research").set_value(False).run()
+        self.assertFalse(read_json(self.settings)["read_shared_research"])
+        self.click(app, "Discover", sidebar=True)
+        app.radio(key="discover-browse").set_value("Research library").run()
+        self.assertTrue(any("Reading shared research is off" in item.value for item in app.info))
+
+
+    def test_research_share_switch_requires_confirmation_and_can_be_disabled(self):
+        from research_library import auto_share_settings
+        inbox = self.root / "incoming"
+        inbox.mkdir()
+        self.settings.write_text('{"research_library_enabled":true}', encoding="utf-8")
+        with patch.dict(os.environ, {"EZPROP_RESEARCH_CONTRIBUTIONS_DIR": str(inbox)}):
+            app = self.app()
+            self.click(app, "Discover", sidebar=True)
+            app.radio(key="discover-browse").set_value("Research library").run()
+            self.assertFalse(app.toggle(key="research-auto-share-switch").value)
+            app.toggle(key="research-auto-share-switch").set_value(True).run()
+            self.assertFalse(app.toggle(key="research-auto-share-switch").value)
+            self.assertFalse(auto_share_settings(self.projects))
+            app.multiselect(key="research-contribute-platforms").set_value(["PeerTube"]).run()
+            self.assertTrue(app.button(key="research-auto-share-confirm").disabled)
+            app.checkbox(key="research-contribute-permission").check().run()
+            app.button(key="research-auto-share-confirm").click().run()
+            self.assertFalse(app.exception)
+            self.assertTrue(app.toggle(key="research-auto-share-switch").value)
+            self.assertFalse(list(inbox.iterdir()))
+            app.toggle(key="research-auto-share-switch").set_value(False).run()
+            self.assertFalse(auto_share_settings(self.projects))
+            self.assertFalse(app.exception)
+
+    def test_research_reset_is_available_from_the_count(self):
+        with patch.dict(os.environ, {"EZPROP_SHORTS_RESEARCH":"1"}):
+            app = self.app()
+            self.click(app, "Discover", sidebar=True)
+            app.radio(key="discover-browse").set_value("Research library").run()
+            self.assertFalse(app.button(key="research-reset-quota").disabled)
+            self.assertTrue(any("last 12 hours" in x.label for x in app.metric))
+            app.button(key="research-reset-quota").click().run()
+            self.assertFalse(app.exception)
+            self.assertTrue(app.button(key="research-reset-quota").disabled)
+            self.assertTrue(any("Reset queued" in x.value for x in app.caption))
+
+    def test_research_library_shows_watch_results_without_a_manual_form(self):
+        row = {"seconds": 4, "cuts": 1, "first_cut": 2, "audio": "audible", "first_sound": 1}
+        with patch("clip_study.history", return_value=[row]), patch.dict(os.environ, {"EZPROP_SHORTS_RESEARCH":"1"}):
+            app = self.app()
+            self.click(app, "Discover", sidebar=True)
+            app.radio(key="discover-browse").set_value("Research library").run()
+            self.assertFalse(app.exception)
+            self.assertFalse(any(x.label == "Learn from actual clips" for x in app.expander))
+            self.assertFalse(any(x.label == "Search and analyze clips" for x in app.button))
+            self.assertTrue(any("Clips studied from video and audio on this PC: 1" in x.value for x in app.caption))
+            self.assertTrue(any(x.label == "Share clip info" for x in app.button))
+
+    def test_published_benchmark_is_read_only_and_separate_from_snapshot(self):
+        from research_library_panel import benchmark_rows
+        from research_library import shared_rows
+        snapshot = self.root / "shared.json"
+        report = snapshot.with_name("short-video-benchmark.json")
+        self.enterContext(patch.dict(os.environ, {"EZPROP_RESEARCH_LIBRARY_FILE":str(snapshot)}))
+        rows = [{"platform": p, "clips": n, "median_seconds": d, "caption_words": 12,
+                 "median_plays": 500, "hashtags": 2} for p,n,d in
+                (("TikTok",498,22.5),("Instagram Reels",497,31.9),("Facebook Reels",5,None))]
+        write_json(report, {"version":1,"platforms":rows})
+        original = report.read_bytes()
+        self.assertEqual(benchmark_rows(),tuple(rows))
+        app = self.app()
+        self.click(app,"Discover",sidebar=True)
+        app.radio(key="discover-browse").set_value("Research library").run()
+        self.assertFalse(app.exception)
+        self.assertTrue(any(e.label=="Published short-video benchmark" for e in app.expander))
+        self.assertEqual(shared_rows(),())
+        self.assertEqual(report.read_bytes(),original)
+        rows[0]["post_id"] = "not an aggregate"
+        write_json(report, {"version":1,"platforms":rows})
+        self.assertEqual(benchmark_rows(),())
 
     def test_home_shortcuts_only_appear_for_work_that_exists(self):
         app = self.app()
@@ -151,17 +358,55 @@ class SidebarTest(unittest.TestCase):
         self.assertEqual(app.session_state["waiting_source"], project.name)
         self.assertFalse(app.exception)
 
+    def test_license_info_explains_permissions_and_links_to_source_terms(self):
+        app = self.app()
+        self.click(app, "About EZProp", sidebar=True)
+        app.radio(key="about-tab").set_value("License Info").run()
+        self.assertIn("About EZProp", [entry.value for entry in app.title])
+        self.assertIn("Can I use this video?", [entry.value for entry in app.subheader])
+        copy = " ".join(entry.value for entry in app.markdown)
+        for detail in ("doesn't clear the rights", "creativecommons.org/licenses/by/4.0/",
+                       "newsroom.ap.org", "reutersconnect.com", "legal.un.org/avl/terms.html"):
+            self.assertIn(detail, copy)
+
     def test_how_it_works_sidebar_guide_links_to_picker_settings(self):
         app = self.app()
-        self.click(app, "How it works", sidebar=True)
-        self.assertIn("How it works", [element.value for element in app.title])
-        self.assertIn("What makes it useful", [element.value for element in app.subheader])
+        self.click(app, "About EZProp", sidebar=True)
+        self.assertEqual(app.radio(key="about-tab").value, "How it works")
+        self.assertIn("About EZProp", [element.value for element in app.title])
+        self.assertIn("Clip a recording", [element.value for element in app.subheader])
+        self.assertIn("Create a video from scratch", [element.value for element in app.subheader])
         self.assertTrue(any(x.label == "How picker learning works" for x in app.expander))
         guide = "\n".join(element.value for element in app.markdown)
         self.assertIn("at least 24 usable samples", guide)
         self.assertIn("at least 12 eligible decisions", guide)
         self.click(app, "Open picker settings")
         self.assertTrue(any(x.label == "Learn from public research and my reviews" for x in app.toggle))
+
+    def test_about_privacy_links_to_settings_without_changing_defaults(self):
+        app = self.app()
+        self.click(app, "About EZProp", sidebar=True)
+        tabs = app.radio(key="about-tab")
+        self.assertEqual(tabs.options, ["How it works", "License Info", "Privacy Notice", "Patch Notes"])
+        tabs.set_value("Privacy Notice").run()
+        self.assertIn("What stays local", [entry.value for entry in app.subheader])
+        copy = " ".join(entry.value for entry in app.markdown)
+        for detail in ("off by default", "Auto-share", "does not publish", "credentials",
+                       "imported video, audio and images", "temporary files on your PC"):
+            self.assertIn(detail, copy)
+        self.click(app, "Open privacy controls in Settings")
+        self.assertEqual(app.session_state["page"], "Settings")
+        self.assertTrue(next(t for t in app.toggle if t.label == "Use shared research").value)
+        self.assertFalse(next(t for t in app.toggle if t.label == "Contribute public research").value)
+        self.assertFalse(app.exception)
+
+    def test_legacy_license_page_opens_the_license_tab(self):
+        app = self.app()
+        app.session_state["page"] = "License Info"
+        app.run()
+        self.assertEqual(app.session_state["page"], "About EZProp")
+        self.assertEqual(app.radio(key="about-tab").value, "License Info")
+        self.assertFalse(app.exception)
 
     def test_discover_research_shows_authorized_observations_and_clears_them(self):
         from clip_research import import_path
@@ -231,6 +476,37 @@ class SidebarTest(unittest.TestCase):
         self.assertIn("My edited title", [element.value for element in app.text])
         self.assertIn("My edited caption", [element.value for element in app.text])
 
+    def test_can_navigate_while_feeds_and_home_details_are_pending(self):
+        from threading import Event
+        finish_feed, finish_details = Event(), Event()
+        self.addCleanup(finish_feed.set)
+        self.addCleanup(finish_details.set)
+
+        def feeds(**_):
+            if not finish_feed.wait(8):
+                raise RuntimeError("test did not release feeds")
+            return [self.story], []
+
+        def details(stories):
+            if not finish_details.wait(8):
+                raise RuntimeError("test did not release details")
+            return list(stories)
+
+        with patch("feeds.collect_feeds", side_effect=feeds), patch("feeds.snapshot_details", side_effect=details):
+            app = self.app()
+            self.assertIn("Checking public feeds...", [item.value for item in app.caption])
+            self.click(app, "Discover", sidebar=True)
+            self.assertIn("Checking public feeds...", [item.value for item in app.caption])
+            self.click(app, "Add video", sidebar=True)
+            self.assertEqual(app.session_state["page"], "Add Source")
+            finish_feed.set()
+            self.click(app, "Home", sidebar=True)
+            self.await_archive(app, lambda: any("Adding thumbnails" in item.value for item in app.caption))
+            self.assertTrue(any(self.story.title in item.proto.body for item in app.get("html")))
+            self.click(app, "Settings", sidebar=True)
+            self.assertEqual(app.session_state["page"], "Settings")
+            finish_details.set()
+
     def test_discover_refresh_bypasses_cache_and_adds_new_items(self):
         from unittest.mock import Mock
 
@@ -246,7 +522,7 @@ class SidebarTest(unittest.TestCase):
             app.run()
             self.assertEqual(feed.call_count, 1)
             self.click(app, "Refresh")
-            self.assertIn(fresh.title, [item.value for item in app.text])
+            self.await_archive(app, lambda: fresh.title in [item.value for item in app.text])
             self.assertEqual(feed.call_count, 2)
 
     def test_automatic_publisher_rank_and_follow(self):
@@ -395,7 +671,7 @@ class SidebarTest(unittest.TestCase):
         self.assertEqual([item.label for item in app.sidebar.button], [
             "Home", "Discover", "Add video", *(["Create video"] if os.name == "nt" else []),
             "Saved videos", "Processing queue", "Needs review", "Approved", "Rejected",
-            "How it works", "Settings",
+            "About EZProp", "Settings",
         ])
         self.assertTrue(any("Test article" in item.proto.body for item in app.get("html")))
         self.click(app, "Discover", sidebar=True)
@@ -490,21 +766,18 @@ class SidebarTest(unittest.TestCase):
             self.assertEqual(app.text_input(key="add_source_url").value, video.recording)
 
     @unittest.skipUnless((APP.parents[1] / "assets/sample.mp4").is_file(), "sample media is unavailable")
-    def test_movie_discovery_starters_and_import_handoff(self):
+    def test_movie_discovery_restricted_starter_remains_visible_without_import(self):
         app = self.app()
         self.click(app, "Discover", sidebar=True)
-        self.assertEqual([item.value for item in app.caption if item.value in
-                          {"Westerns", "War films", "Heroic epics"}][:3],
-                         ["Westerns", "War films", "Heroic epics"])
-        self.click(app, "Browse movie clips")
+        self.assertFalse(any("Featured movie clips" in item.value for item in app.markdown))
+        next(r for r in app.radio if r.label == "Browse").set_value("Movie clips").run()
+        self.assertTrue(any("Featured movie clips" in item.value for item in app.markdown))
+        self.assertTrue(any("Westerns" in item.value for item in app.caption))
         self.assertFalse(app.exception)
         self.assertFalse(any(widget.label == "Movie topic" for widget in app.selectbox))
         self.assertIn("The Mummy: Imhotep", [item.value for item in app.text])
-        entry = next(button for button in app.button if button.key == "movie-use-YL_90r0J120")
-        entry.click().run()
-        self.assertFalse(app.exception)
-        self.assertEqual(app.text_input(key="add_source_url").value,
-                         "https://www.youtube.com/watch?v=YL_90r0J120")
+        self.assertFalse(any(button.key == "movie-use-YL_90r0J120" for button in app.button))
+        self.assertTrue(any("Source link only" in item.value for item in app.caption))
         self.assertEqual(list_jobs("local"), [])
 
     def test_movie_discovery_custom_search_shows_matching_scene(self):
@@ -521,29 +794,96 @@ class SidebarTest(unittest.TestCase):
             self.assertIn("Cleopatra movie scene", [item.value for item in app.text])
             self.assertTrue(any("1,234 views" in item.value and "0 likes" in item.value for item in app.caption))
 
-    def test_online_sample_prefills_youtube_without_queueing(self):
-        self.source("a")
-        app = self.app()
-        self.click(app, "Try a sample")
-        self.assertEqual(app.radio(key="source_method").value, "Link")
-        self.assertEqual(app.text_input(key="add_source_url").value,
-                         "https://www.youtube.com/watch?v=pRSaSwbiMhE")
-        self.assertEqual(list_jobs("local"), [])
+    def test_restricted_feeds_and_snapshot_keep_other_one_click_buttons(self):
+        restricted = Story("Restricted example", "https://www.youtube.com/watch?v=bbbbbbbbbbb",
+                           "Fox News", "Politics & society", None, "https://www.youtube.com/watch?v=bbbbbbbbbbb")
+        with patch("feeds.collect_feeds", return_value=([restricted, self.story], [])):
+            app = self.app()
+            self.assertEqual(sum(button.label == "Use this video" for button in app.button), 1)
+            self.click(app, "Discover", sidebar=True)
+            self.assertIn("Restricted example", [item.value for item in app.text])
+            self.assertEqual(sum(button.label == "Use this video" for button in app.button), 1)
 
-    def test_selected_sample_prefills_an_existing_local_excerpt(self):
-        sample = self.root / "selected-sample.mp4"
-        sample.write_bytes(b"Local sample")
-        app = self.app()
-        self.click(app, "Try a sample")
-        self.assertEqual(app.radio(key="source_method").value, "Local path")
-        self.assertEqual(app.text_input(key="local_video_path").value, str(sample))
-        self.assertEqual(app.text_input(key="add_source_url").value,
-                         "https://www.youtube.com/watch?v=pRSaSwbiMhE&t=84s")
-        self.assertEqual(list_jobs("local"), [])
+    def test_health_discovery_filters_and_never_offers_direct_import(self):
+        recording = "https://www.youtube.com/watch?v=aaaaaaaaaaa"
+        health = [
+            Story("Official briefing", recording, "FDA video", HEALTH_TOPIC, None, recording),
+            Story("Device alert", "https://www.gov.uk/device-alert", "UK MHRA", HEALTH_TOPIC, None),
+            self.story,
+        ]
+        with patch("feeds.collect_feeds", return_value=(health, [])):
+            app = self.app()
+            self.click(app, "Discover", sidebar=True)
+            browse = next(r for r in app.radio if r.label == "Browse")
+            self.assertNotIn(HEALTH_TOPIC, browse.options)
+            app.selectbox(key="feed-topic").select(HEALTH_TOPIC).run()
+            self.assertFalse(app.exception)
+            captions = [item.value for item in app.caption]
+            self.assertTrue(any("Source link only" in caption for caption in captions))
+            self.assertIn("Official briefing", [item.value for item in app.text])
+            self.assertFalse(any(button.label in ("Use this video", "Upload MP4") for button in app.button))
+            app.selectbox(key="health-kind").select("Safety alert").run()
+            self.assertIn("Device alert", [item.value for item in app.text])
+            self.assertTrue(any("UK MHRA | Article" in w.proto.body for w in app.get("html")
+                                if hasattr(w.proto, "body")))
+            self.assertTrue(any("Views and likes not reported" in item.value for item in app.caption))
+            self.assertNotIn("Official briefing", [item.value for item in app.text])
+            with patch("feeds.collect_video_catalog", return_value=(health, [], [])):
+                next(r for r in app.radio if r.label == "Browse").set_value("Video archives").run()
+                app.selectbox(key="content-topic").select(HEALTH_TOPIC).run()
+                self.await_archive(app, lambda: any(x.value == "Official briefing" for x in app.text))
+                self.assertNotIn("Device alert", [item.value for item in app.text])
+                self.assertTrue(any("Views unavailable" in x.value for x in app.caption))
+                self.assertFalse(any(button.label in ("Use this video", "Upload MP4") for button in app.button))
+
+    def test_reviewed_health_download_opens_creator_and_preserves_credits(self):
+        from health_media import HEALTH_DOWNLOADS
+        from video_creator import Media
+
+        item = HEALTH_DOWNLOADS[0]
+        alert = Story("Device alert", "https://www.gov.uk/device-alert", "UK MHRA", HEALTH_TOPIC, None)
+        media = Media("fda.mp4", b"fixture", "Source: FDA", True)
+        with patch("feeds.collect_feeds", return_value=([alert], [])), \
+                patch("feeds.collect_video_catalog", return_value=([], [], [])), \
+                patch("video_creator_panel.fetch_health_visual", return_value=media) as download:
+            app = self.app()
+            self.click(app, "Discover", sidebar=True)
+            app.selectbox(key="feed-topic").select(HEALTH_TOPIC).run()
+            self.assertEqual(sum(item.label == "Import visual" for item in app.button), 1)
+            self.assertNotIn("Use this video", [item.label for item in app.button])
+            next(r for r in app.radio if r.label == "Browse").set_value("Video archives").run()
+            app.selectbox(key="content-topic").select(HEALTH_TOPIC).run()
+            self.await_archive(app, lambda: any(item.label == "Import visual" for item in app.button))
+            self.click(app, "Import visual")
+            self.assertEqual(app.session_state["page"], "Create video")
+            download.assert_not_called()
+            self.click(app, "Add visual to scene")
+            download.assert_called_once_with(item.url)
+            scene = app.session_state["create-scenes"][0]
+            self.assertEqual(app.session_state["create-stock-assets"], {scene: media})
+            self.assertEqual(app.number_input(key=f"create-hold-{scene}").value, item.seconds)
+            self.assertEqual(app.selectbox(key=f"create-fit-{scene}").value, "Fit inside")
+            self.assertEqual(list_jobs("local"), [])
+
+    def test_link_routing_uses_audio_without_queueing_or_adding_media(self):
+        for track, page in ((True, "Add Source"), (False, "Create video"), (None, "Add Source")):
+            with self.subTest(track=track), patch("link_audio.probe_link_audio", return_value=track) as probe:
+                cache_data.clear()
+                app = self.app()
+                self.click(app, "Use this video")
+                probe.assert_called_once_with(self.story.recording)
+                self.assertEqual(app.session_state["page"], page)
+                if page == "Add Source":
+                    self.assertEqual(app.text_input(key="add_source_url").value, self.story.recording)
+                    self.assertEqual(any("could not be confirmed" in item.value for item in app.info), track is None)
+                else:
+                    self.assertEqual(app.session_state["create-linked-source"], self.story.recording)
+                    self.assertEqual(app.session_state["create-stock-assets"], {})
+                self.assertEqual(list_jobs("local"), [])
 
     def test_sample_opens_add_source_without_queueing(self):
         app = self.app()
-        self.click(app, "Try offline sample")
+        self.click(app, "Try a sample")
         self.assertEqual(app.radio[0].value, "Sample")
         self.assertEqual(list_jobs("local"), [])
         self.click(app, "Generate clips")
@@ -621,7 +961,7 @@ class SidebarTest(unittest.TestCase):
         if os.name == "nt":
             self.click(app, "Export MP4")
             aspect = next(widget for widget in app.selectbox if widget.label == "Aspect ratio")
-            self.assertEqual(aspect.options, ["Vertical (9:16)", "Landscape (16:9)", "Square (1:1)"])
+            self.assertEqual(aspect.options, ["Vertical (9:16)", "Landscape (16:9)", "Square (1:1)", "Portrait (4:5)", "Classic (4:3)"])
         response = self.media_response(first)
         self.assertEqual(response.headers["content-disposition"], 'attachment; filename="clip-01.mp4"')
         app.button(key=f"decision-{first.name}-1").click().run()
@@ -668,6 +1008,12 @@ class SidebarTest(unittest.TestCase):
             self.click(app, "Generate preview")
             self.assertEqual(render.call_count, 2)
             self.assertEqual(render.call_args.kwargs["panels"][0].zoom, 130)
+            select("Resolution").select("1440p | 2560 × 1440").run()
+            self.assertFalse(app.exception)
+            self.assertEqual(render.call_count, 2)
+            self.click(app, "Generate preview")
+            self.assertEqual(render.call_count, 3)
+            self.assertEqual(render.call_args.kwargs["resolution"], "1440 × 2560")
 
     def test_cleanup_moves_ten_oldest_across_sources_only_above_fifty(self):
         first, second = self.source("a", 26), self.source("b", 25)

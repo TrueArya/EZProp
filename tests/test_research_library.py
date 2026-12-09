@@ -17,6 +17,43 @@ def clip(i, platform="YouTube Shorts", **changes):
 
 
 class ResearchLibraryTest(unittest.TestCase):
+
+    def test_auto_share_requires_separate_opt_in_and_only_sends_new_eligible_rows(self):
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            inbox = base / "incoming"
+            inbox.mkdir()
+            other = base / "other"
+            other.mkdir()
+            projects = base / "projects"
+            settings = base / "settings.json"
+            settings.write_text('{"research_library_enabled":true}', encoding="utf-8")
+            with (patch("workspace.local_mode", return_value=True),
+                  patch("research_library.archive_path", return_value=base / "archive.sqlite3"),
+                  patch.dict(r.os.environ, {"EZPROP_RESEARCH_CONTRIBUTIONS_DIR": str(inbox)})):
+                items = [clip(1, "PeerTube"), clip(2, source="local_import"), clip(3)]
+                self.assertEqual(r.submit_new_observations(items, NOW, projects=projects), 0)
+                with self.assertRaises(ValueError):
+                    r.configure_auto_share(["PeerTube"], projects=projects, destination=str(inbox), now=NOW)
+                with self.assertRaises(ValueError):
+                    r.configure_auto_share(["PeerTube"], projects=projects, permission=True, destination=str(other), now=NOW)
+                r.configure_auto_share(["PeerTube"], projects=projects, permission=True, destination=str(inbox), now=NOW)
+                self.assertEqual(r.submit_new_observations(items, NOW-1, projects=projects), 0)
+                self.assertEqual(r.submit_new_observations(items, NOW, projects=projects), 1)
+                self.assertEqual(r.submit_new_observations(items, NOW, projects=projects), 0)
+                file, = inbox.glob("*.json")
+                packed = file.read_bytes()
+                self.assertNotIn(b"PRIVATE", packed)
+                self.assertNotIn(b"example-1", packed)
+                row, = r.read_bundle(packed, NOW)
+                self.assertEqual(row[0], "PeerTube")
+                with patch.dict(r.os.environ, {"EZPROP_RESEARCH_CONTRIBUTIONS_DIR": str(other)}):
+                    self.assertEqual(r.submit_new_observations([clip(5, "PeerTube")], NOW, projects=projects), 0)
+                    self.assertFalse(list(other.iterdir()))
+                r.configure_auto_share(projects=projects)
+                self.assertFalse(r.auto_share_settings(projects))
+                self.assertEqual(r.submit_new_observations([clip(5, "PeerTube")], NOW, projects=projects), 0)
+
     def test_roundtrip_excludes_identifiers_and_local_data(self):
         with TemporaryDirectory() as tmp:
             db=Path(tmp)/"library.sqlite3"
@@ -63,7 +100,7 @@ class ResearchLibraryTest(unittest.TestCase):
                 quota_cycle(path,Event(),NOW+13*3600,sources=providers,youtube=lambda *_: [])
                 self.assertEqual(len(r.local_rows(NOW+13*3600,path=db)),1)
 
-    def test_starter_requires_fresh_samples_across_platforms_and_opt_in(self):
+    def test_starter_reads_by_default_independently_of_contributions(self):
         from picker_learning import profile_for
         rows=[r.public_row(clip(i,platform,duration_seconds=seconds),r.today(NOW))
               for platform,seconds in (("YouTube Shorts",30),("PeerTube",50)) for i in range(25)]
@@ -75,9 +112,44 @@ class ResearchLibraryTest(unittest.TestCase):
                 patch("research_library.shared_rows",return_value=rows) as shared, \
                 patch("picker_learning.time.time",return_value=NOW):
             projects=Path(tmp)/"projects"
-            self.assertIsNone(profile_for(projects,24).public_seconds)
-            shared.assert_not_called()
-            (projects.parent/"settings.json").write_text('{"research_library_enabled":true}',encoding="utf-8")
             profile=profile_for(projects,24)
             self.assertEqual(profile.public_seconds,40)
             self.assertTrue(profile.shared_reference)
+            self.assertFalse(r.enabled(projects))
+            shared.assert_called_once()
+            (projects.parent/"settings.json").write_text(
+                '{"read_shared_research":false,"research_library_enabled":true}',encoding="utf-8")
+            self.assertTrue(r.enabled(projects))
+            self.assertIsNone(profile_for(projects,24).public_seconds)
+            shared.assert_called_once()
+
+    def test_shared_inbox_requires_explicit_permission_and_uses_local_rows_only(self):
+        with TemporaryDirectory() as tmp:
+            base=Path(tmp)
+            projects=base/"projects"
+            inbox=base/"submissions"
+            inbox.mkdir()
+            approved=base/"approved"
+            approved.mkdir()
+            snapshot=approved/"shared.json"
+            shared=r.public_row(clip(9,"PeerTube"),r.today(NOW))
+            snapshot.write_bytes(r.encode([shared]))
+            eligible=r.public_row(clip(1,"PeerTube"),r.today(NOW))
+            with patch.dict(r.os.environ, {"EZPROP_RESEARCH_LIBRARY_FILE":str(snapshot),
+                                          "EZPROP_RESEARCH_CONTRIBUTIONS_DIR":str(inbox),
+                                          "EZPROP_STORAGE":str(base/"private")}), \
+                    patch("research_library.time.time", return_value=NOW):
+                r.archive_posts([clip(1,"PeerTube"),clip(2,"Dailymotion"),clip(3,"PeerTube",source="local_import")],NOW)
+                with self.assertRaises(ValueError):
+                    r.save_contribution(["PeerTube"],projects=projects,permission=True)
+                (base/"settings.json").write_text('{"research_library_enabled":true}',encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    r.save_contribution(["PeerTube"],projects=projects)
+                self.assertEqual(list(inbox.iterdir()),[])
+                target=r.save_contribution(["PeerTube"],projects=projects,permission=True)
+                self.assertEqual(target.parent,inbox)
+                self.assertEqual(r.load_bundle(target,NOW),(eligible,))
+                self.assertEqual(r.load_bundle(snapshot,NOW),(shared,))
+                with patch.dict(r.os.environ,{"EZPROP_RESEARCH_CONTRIBUTIONS_DIR":str(base)}):
+                    with self.assertRaises(ValueError):
+                        r.save_contribution(["PeerTube"],projects=projects,permission=True)

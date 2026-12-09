@@ -1,3 +1,4 @@
+import unittest
 import io, os, shutil, tempfile
 from pathlib import Path
 from unittest import TestCase, skipUnless
@@ -88,12 +89,15 @@ class CreatorEditingAppTest(TestCase):
             app.run()
             app.button(key="create-example").click().run()
             scene=app.session_state["create-scenes"][1]
+            entrance=app.selectbox(key=f"create-transition-{scene}")
+            self.assertEqual(entrance.options[0],"None")
+            self.assertEqual(entrance.value,"Cut")
             app.selectbox(key=f"create-transition-{scene}").select("Crossfade").run()
             app.selectbox(key="create-caption-font").select("Georgia").run()
             app.slider(key="create-caption-size").set_value(48).run()
             app.color_picker(key="create-caption-color").set_value("#FFE033").run()
             def fake(scenes,root,*args,**kwargs):
-                output=root/"preview"
+                output=root/("preview-"+str(kwargs.get("resolution")))
                 output.mkdir()
                 (output/"video.mp4").write_bytes(b"fixture")
                 return output,12.
@@ -103,6 +107,65 @@ class CreatorEditingAppTest(TestCase):
                 self.assertEqual(render.call_args.args[0][1].transition,"Crossfade")
                 self.assertEqual(render.call_args.kwargs["style"],CaptionStyle("Georgia",48,"#FFE033"))
                 self.assertEqual(len(app.get("download_button")),1)
+                app.selectbox(key="create-resolution").select("1080p | 1080 × 1920").run()
+                self.assertFalse(app.exception)
+                self.assertEqual(len(app.get("download_button")),0)
+                app.button(key="create-render").click().run()
+                self.assertFalse(app.exception)
+                self.assertEqual(render.call_args.kwargs["resolution"],"1080 × 1920")
                 app.slider(key="create-caption-size").set_value(50).run()
                 self.assertFalse(app.exception)
                 self.assertEqual(len(app.get("download_button")),0)
+
+@skipUnless(os.name=="nt", "Windows Create video workspace")
+class CreatorWorkspaceTest(unittest.TestCase):
+    def test_studio_groups_controls_and_scene_edits_survive_tab_changes(self):
+        from streamlit.testing.v1 import AppTest
+        with tempfile.TemporaryDirectory() as d, patch.dict(os.environ, {
+            "EZPROP_LOCAL":"1", "EZPROP_SERVER":"1", "EZPROP_STORAGE":d, "EZPROP_SHORTS_RESEARCH":"0"
+        }), patch("workspace.DATA", Path(d)/"projects"):
+            app=AppTest.from_file(str(Path(__file__).resolve().parents[1]/"src"/"app.py"),
+                                  default_timeout=10)
+            app.session_state["page"]="Create video"
+            app.run()
+            self.assertFalse(app.exception)
+            self.assertEqual([tab.label for tab in app.tabs], ["Scenes", "Audio", "Voice & captions", "Export settings"])
+            self.assertTrue(any("No preview yet" in item.proto.body for item in app.get("html")))
+            keys=app.session_state["create-scenes"]
+            first=keys[0]
+            app.text_input(key=f"create-title-{first}").set_value("Keep this scene").run()
+            app.selectbox(key="create-aspect").select("Square (1:1)").run()
+            self.assertEqual(app.text_input(key=f"create-title-{first}").value, "Keep this scene")
+            app.button(key="create-add").click().run()
+            self.assertEqual(len(app.session_state["create-scenes"]),3)
+            self.assertEqual(app.text_input(key=f"create-title-{first}").value, "Keep this scene")
+
+
+class CreatorLocalStorageTest(TestCase):
+    def test_image_music_and_voice_render_in_local_session_and_are_cleaned_up(self):
+        if not all(shutil.which(os.getenv(t.upper(), t)) for t in ("ffmpeg", "ffprobe")):
+            self.skipTest("FFmpeg required")
+        import wave
+        from PIL import Image
+        from video_creator import new_creator_workspace
+        image = io.BytesIO()
+        Image.new("RGB", (40, 40), "navy").save(image, format="PNG")
+        audio = io.BytesIO()
+        with wave.open(audio, "wb") as wav:
+            wav.setparams((1, 2, 24000, 0, "NONE", "not compressed"))
+            wav.writeframes(b"\x00\x00" * 24000)
+        sound = audio.getvalue()
+        with tempfile.TemporaryDirectory() as local, patch.dict(os.environ, {"LOCALAPPDATA": local}):
+            with new_creator_workspace() as work:
+                root = Path(work)
+                self.assertEqual(root.parent, Path(local) / "EZProp" / "CreatorScratch")
+                preview, _ = build([Scene("Test", "", Media("local.png", image.getvalue()), hold=1.2)],
+                                   root, caption_mode="Off", music=Media("local-music.wav", sound),
+                                   imported_voice=Media("local-voice.wav", sound))
+                self.assertTrue(preview.is_relative_to(root))
+                self.assertTrue((preview / "video.mp4").is_file())
+                self.assertEqual((preview / "audio-0.wav").read_bytes(), sound)
+                self.assertEqual((preview / "voice.wav").read_bytes(), sound)
+                with Image.open(next(root.glob("scenes/*/visual.png"))) as saved_visual:
+                    self.assertEqual(saved_visual.getpixel((0, 0)), (0, 0, 128))
+            self.assertFalse(root.exists())

@@ -4,11 +4,7 @@ import os
 import shutil
 import subprocess
 import sys
-import tempfile
-import time
 from pathlib import Path
-from urllib.request import ProxyHandler, build_opener
-from urllib.error import URLError
 
 from setup_first_run import FILES, install as install_speech
 
@@ -20,14 +16,7 @@ MODEL = SHARED / "models" / "whisper-base-v1"
 TOOL_VERSIONS = {
     "ffmpeg": ("Gyan.FFmpeg", "9.1"),
     "runtime": ("Microsoft.VCRedist.2015+.x64", None),
-    "deno": ("DenoLand.Deno", "2.6.10"),
-    "ollama": ("Ollama.Ollama", "0.40.21"),
 }
-DOWNLOADS = {
-    "archive": ("https://github.com/NVIDIA/NeMo-Speech.cpp/releases/download/v0.3.1/nemo-speech-0.3.1-windows-x86_64-cpu.zip", 9_000_000),
-    "model": ("https://huggingface.co/nvidia/Nemotron-3-Diarization/resolve/f667ed73aee57d40cc39428eb768b4fd87a0a29e/Nemotron-3-Diarization.q8_0.gguf", 108_000_000),
-}
-NO_PROXY = build_opener(ProxyHandler({}))
 
 
 def exe(name):
@@ -150,12 +139,7 @@ def default_ranker():
         mode = (SHARED / "ranking-mode").read_text(encoding="ascii").strip()
     except FileNotFoundError:
         mode = None
-    return mode if mode in ("ollama", "basic") else ("basic" if (ROOT / ".ezprop-portable").is_file() else "ollama")
-
-
-def choose_ranker(mode):
-    SHARED.mkdir(parents=True, exist_ok=True)
-    (SHARED / "ranking-mode").write_text(mode, encoding="ascii")
+    return mode if mode in ("ollama", "basic") else "basic"
 
 
 def launch_env():
@@ -183,100 +167,14 @@ def install_core(python, shared, marker, need):
     return python
 
 
-def nvidia():
-    from setup_nvidia import prepare
-    from urllib.request import urlopen
-
-    dest = SHARED / "models/nvidia"
-    if dest.exists() or (ROOT / "data/models/nvidia").exists():
-        print("NVIDIA assets already exist in this copy. Nothing was downloaded or overwritten.")
-        return
-    with tempfile.TemporaryDirectory(prefix="ezprop-nvidia-") as temp:
-        local = {}
-        for name, (url, limit) in DOWNLOADS.items():
-            path = Path(temp) / name
-            print(f"Downloading NVIDIA {name}...")
-            with urlopen(url, timeout=60) as response, path.open("xb") as stream:
-                if not response.geturl().startswith("https://"):
-                    raise RuntimeError("NVIDIA download did not stay on HTTPS.")
-                left = limit
-                while chunk := response.read(1024 * 1024):
-                    left -= len(chunk)
-                    if left < 0:
-                        raise RuntimeError("NVIDIA download exceeded its expected size.")
-                    stream.write(chunk)
-            local[name] = path
-        prepare(local["archive"], local["model"], dest)
-    print("NVIDIA checksums matched. Enable Speaker colors when adding a source.")
-
-
-def ollama():
-    import json
-
-    if not exe("ollama"):
-        winget("ollama")
-    path = exe("ollama")
-    if path is None:
-        raise RuntimeError("Ollama was not found after setup.")
-    url = "http://127.0.0.1:11434/api/tags"
-    def tags():
-        with NO_PROXY.open(url, timeout=2) as response:
-            return [m["name"] for m in json.load(response)["models"]]
-    try:
-        names = tags()
-    except (OSError, URLError):
-        env = os.environ.copy()
-        env["OLLAMA_HOST"] = "127.0.0.1:11434"
-        subprocess.Popen([path, "serve"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                         stderr=subprocess.DEVNULL, env=env,
-                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        for _ in range(24):
-            time.sleep(.5)
-            try:
-                names = tags()
-                break
-            except (OSError, URLError):
-                continue
-        else:
-            raise RuntimeError("Start Ollama and retry the optional setup.")
-    if "qwen2.5:3b" not in names:
-        env = os.environ.copy()
-        env["OLLAMA_HOST"] = "127.0.0.1:11434"
-        run([path, "pull", "qwen2.5:3b"], env=env)
-    choose_ranker("ollama")
-    print("Local advanced ranking is enabled. Keep Ollama running while generating clips.")
-
-
-def extras():
-    print("1. NVIDIA speaker colors (official NVIDIA downloads, about 110 MiB)")
-    print("2. YouTube import (Deno via WinGet if Deno or Node is missing)")
-    print("3. Ollama ranking + Qwen2.5 3B (about 1.9 GB; commercial use requires permission)")
-    print("4. Switch back to basic ranking (no downloads)")
-    print("5. Natural narration (Kokoro, about 170 MB of downloads; no account)")
-    choice = input("Choose 1-5 (Enter to cancel): ").strip()
-    if choice == "5":
-        print("Downloads pinned voice assets from GitHub and Python wheels from PyPI.")
-        print("Installs for this Windows user only. Narration runs offline.")
-        if consent():
-            from setup_narration import install
-            install()
-        return
-    if choice == "4":
-        choose_ranker("basic")
-    elif choice == "2" and (exe("deno") or exe("node")):
-        print("A YouTube JavaScript runtime is already available.")
-    elif choice in ("1", "2", "3") and consent():
-        {"1": nvidia, "2": lambda: winget("deno"), "3": ollama}[choice]()
-
-
 def main():
     import struct
 
+    if "--extras" in sys.argv[1:]:
+        print("This beta does not offer optional toolkit setup. Run Start EzProp.cmd for core setup.")
+        return 2
     if sys.platform != "win32" or sys.version_info[:2] != (3, 12) or struct.calcsize("P") != 8:
         raise RuntimeError("One-time setup requires 64-bit Python 3.12 on Windows.")
-    if "--extras" in sys.argv[1:]:
-        extras()
-        return 0
     python, shared, marker = env_info()
     need = missing_tools()
     required = [TOOL_VERSIONS[key][0] for key in need]

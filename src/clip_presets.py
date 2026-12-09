@@ -7,7 +7,7 @@ from pathlib import Path
 
 from filelock import FileLock, Timeout
 
-from pipeline import ClipSettings, ExportSettings, RESOLUTIONS, SOURCE_FRAMINGS, write_json
+from pipeline import ASPECT_RATIOS, ClipSettings, ExportSettings, RESOLUTIONS, SOURCE_FRAMINGS, write_json
 
 MAX_PRESETS = 24
 MAX_BYTES = 32768
@@ -43,6 +43,7 @@ def normalize_settings(value):
         raise ValueError("Choose a clip length range with two different limits and a valid clip count.")
     if (
         not isinstance(export.resolution, str) or export.resolution not in RESOLUTIONS
+        or not isinstance(export.aspect, str) or export.aspect not in ASPECT_RATIOS
         or export.framing not in FRAMINGS
         or type(export.font_size) is not int or not 32 <= export.font_size <= 72
         or type(export.bottom_margin) is not int or not 5 <= round(export.bottom_margin / 12.8) <= 45

@@ -4,7 +4,7 @@ import os
 import re
 import tempfile
 import threading
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager
 from functools import lru_cache
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -18,8 +18,11 @@ from starlette.routing import Route
 
 from jobs import worker
 from social_suggestions import active as shorts_research_active, research_worker
+import launch_ezprop as launcher
 from launch_ezprop import ALREADY_OPEN, INSTANCE, is_available
 from publishing import read_review
+import buffer_connection
+import update_control
 from workspace import (
     COOKIE, LOCAL_OWNER, PROJECT_ID, SESSION_SECONDS, create_account, local_mode,
     project_root, session_owner, sign_in, sign_out,
@@ -28,6 +31,14 @@ from workspace import (
 
 def request_owner(request):
     return LOCAL_OWNER if local_mode() else session_owner(request.cookies.get(COOKIE))
+
+
+def buffer_start(request):
+    return buffer_connection.start(request) if local_mode() else Response(status_code=404)
+
+
+def buffer_callback(request):
+    return buffer_connection.callback(request) if local_mode() else Response(status_code=404)
 
 
 def launcher_status(request):
@@ -202,7 +213,7 @@ async def lifespan(app):
 
 
 def busy_port():
-    print("error: ezprop already open")
+    print("Error: Port full find another")
     print(f"Error code: {ALREADY_OPEN}")
     return ALREADY_OPEN
 
@@ -223,6 +234,8 @@ def main():
             parser.error(str(error))
         print("Account created.")
         return
+    if not 1024 <= args.port <= 65535:
+        parser.error("Choose a port between 1024 and 65535.")
     origin = os.getenv("EZPROP_ORIGIN", "")
     config = {"server.address": "127.0.0.1", "server.port": args.port}
     if origin:
@@ -233,16 +246,39 @@ def main():
         config.update({"browser.serverAddress": parts.hostname, "browser.serverPort": parts.port or 443})
     os.environ["EZPROP_SERVER"] = "1"
     os.environ["EZPROP_LOCAL"] = "1" if args.local else "0"
+    os.environ["EZPROP_LOCAL_PORT"] = str(args.port)
     # Hold the startup lock for the server's lifetime. A duplicate must not
     # enter Streamlit lifespan or claim jobs if it cannot own this port.
-    port_lock = FileLock(str(Path(tempfile.gettempdir()) / f"ezprop-loopback-{args.port}.lock"))
+    lock_dir = Path(tempfile.gettempdir())
     try:
-        port_lock.acquire(timeout=0)
+        with ExitStack() as locks:
+            port_lock = FileLock(str(lock_dir / f"ezprop-loopback-{args.port}.lock"))
+            port_lock.acquire(timeout=0)
+            locks.callback(port_lock.release)
+            if args.local:
+                instance_lock = FileLock(str(lock_dir / f"ezprop-instance-{INSTANCE}.lock"))
+                instance_lock.acquire(timeout=0)
+                locks.callback(instance_lock.release)
+            if not is_available(args.port):
+                return busy_port()
+            if args.local and hasattr(launcher, "active_port_path"):
+                try:
+                    launcher.write_port(launcher.active_port_path(), args.port)
+                except OSError:
+                    pass
+            if args.local and not origin and os.name == "nt":
+                update_control.enable()
+            run_app(config)
     except Timeout:
         return busy_port()
-    try:
-        if not is_available(args.port):
-            return busy_port()
+    except KeyboardInterrupt:
+        if not update_control.restarting():
+            raise
+    if update_control.restarting():
+        update_control.launch_after_shutdown(port=args.port)
+
+
+def run_app(config):
         st.App(
             Path(__file__).with_name("app.py"),
             lifespan=lifespan,
@@ -255,11 +291,11 @@ def main():
                 Route("/account/login", login_submit, methods=["POST"]),
                 Route("/private-media/{project}/{clip}", media),
                 Route("/ezprop-launch", launcher_status),
+                Route("/buffer/connect", buffer_start),
+                Route("/buffer/callback", buffer_callback),
                 Route("/clip-editor/{asset:path}", clip_editor),
             ],
         ).run(config=config)
-    finally:
-        port_lock.release()
 
 
 if __name__ == "__main__":

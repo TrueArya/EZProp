@@ -212,8 +212,8 @@ def profile_for(projects, fps, *, exclude=None):
         return PickerProfile()
     now = time.time()
     profile = build_profile(local_cache(), review_samples(projects, fps, exclude=exclude), now)
-    from research_library import enabled, shared_rows, starter_hint
-    if profile.public_seconds is None and enabled(projects):
+    from research_library import read_shared_enabled, shared_rows, starter_hint
+    if profile.public_seconds is None and read_shared_enabled(projects):
         target, count = starter_hint(shared_rows(now), now)
         if target is not None:
             return replace(profile, public_seconds=target, public_count=count, shared_reference=True)

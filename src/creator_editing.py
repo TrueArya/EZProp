@@ -2,7 +2,10 @@
 from dataclasses import dataclass
 import re
 
-TRANSITIONS = {"Cut": None, "Crossfade": "fade", "Dip to black": "fadeblack", "Slide left": "slideleft"}
+TRANSITIONS = {"Cut": None, "Crossfade": "fade", "Dip to black": "fadeblack", "Slide left": "slideleft",
+               "Slide right": "slideright", "Slide up": "slideup", "Slide down": "slidedown",
+               "Wipe left": "wipeleft", "Wipe right": "wiperight", "Circle close": "circleclose"}
+EXIT_TRANSITIONS = ("Use next scene's transition", *TRANSITIONS)
 FONTS = ("Arial", "Georgia", "Trebuchet MS", "Consolas")
 PLACEMENT = {"Bottom":2,"Middle":5,"Top":8}
 FIT = ("Fit inside", "Fill frame")
@@ -64,13 +67,15 @@ Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text
 """
 
 
-def transition_graph(frames,kinds,length_ms,fps):
+def transition_graph(frames,kinds,length_ms,fps, *, final="Cut"):
     """Extend the outgoing visual only; don't overlap or shorten either narrator segment."""
     if len(frames)!=len(kinds) or not frames or any(k not in TRANSITIONS for k in kinds):
         raise ValueError("Choose a valid transition for every scene.")
     if type(length_ms) is not int or length_ms not in (250,500,750):
         raise ValueError("Transition length must be 0.25, 0.5, or 0.75 seconds.")
-    if len(frames)<2 or all(k=="Cut" for k in kinds[1:]):
+    if final not in TRANSITIONS:
+        raise ValueError("Choose a valid final transition.")
+    if final == "Cut" and all(k=="Cut" for k in kinds[1:]):
         return [],None
     norm=f"fps={fps},settb=1/{fps},setpts=PTS-STARTPTS,format=yuv444p"
     filters=[f"[{i}:v:0]{norm}[v{i}]" for i in range(len(frames))]
@@ -88,4 +93,12 @@ def transition_graph(frames,kinds,length_ms,fps):
         filters.append(f"[mix{i}]{norm}[out{i}]")
         tail=f"out{i}"
         elapsed+=frames[i]
+    if effect:=TRANSITIONS[final]:
+        count=min(round(length_ms*fps/1000), max(1,frames[-1]-1))
+        # The last scene transitions to black without adding time or moving audio.
+        filters.append(f"[{tail}]split[last][blank]")
+        filters.append(f"[blank]trim=end_frame={count+1},setpts=PTS-STARTPTS,drawbox=c=black:t=fill[black]")
+        filters.append(f"[last][black]xfade=transition={effect}:duration={count/fps:.6f}:"
+                       f"offset={(elapsed-count-1)/fps:.6f},trim=end_frame={elapsed}[ending]")
+        tail="ending"
     return filters,tail

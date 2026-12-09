@@ -82,12 +82,17 @@ class CreateVideoAppTest(TestCase):
             self.assertEqual(len(lines),3)
             self.assertIn("one example",lines[1].value)
             scene=app.session_state["create-scenes"][0]
-            app.button(key=f"create-down-{scene}").click().run()
-            self.assertEqual(app.session_state["create-scenes"][1],scene)
-            app.button(key="create-order-undo").click().run()
-            self.assertEqual(app.session_state["create-scenes"][0],scene)
-            app.button(key="create-order-redo").click().run()
-            self.assertEqual(app.session_state["create-scenes"][1],scene)
+            def click_action(key, expected_index):
+                control = app.button(key=key)
+                self.assertFalse(control.disabled)
+                control.click()
+                app.run()
+                self.assertFalse(app.exception)
+                self.assertEqual(app.session_state["create-scenes"][expected_index], scene)
+
+            click_action(f"create-down-{scene}", 1)
+            click_action("create-order-undo", 0)
+            click_action("create-order-redo", 1)
             app.number_input(key=f"create-hold-{scene}").set_value(8.).run()
             def fake(scenes,root,*args,**kwargs):
                 folder=root/"preview-qa"

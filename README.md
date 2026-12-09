@@ -10,15 +10,25 @@ Turn long recordings into captioned clips you can review before exporting. EZPro
 
 ## Quick start
 
-1. Install [Git for Windows](https://git-scm.com/downloads/win) if needed, then clone the repository:
-   ```powershell
-   git clone https://github.com/TrueArya/EZProp.git
-   cd EZProp
-   ```
-2. Double-click **Start EzProp.cmd**. Approve the one-time setup if prompted. It reuses compatible tools and installs only missing essentials. No separate EZProp installer or API key.
-3. Open **Home → Try a sample**, or upload an MP4 under **Add video**. Generate clips, review them under **Needs review**, then export from **Approved**.
+1. **Get the files.** Extract the Windows ZIP, or clone the repository if you use Git.
+2. **Start EZProp.** Double-click **Start EzProp.cmd** in the extracted folder. Approve one-time setup if prompted. It installs only missing essentials.
+3. **Make a clip.** Open **Home → Try a sample**, or upload an MP4 you have permission to edit in **Add video**. Follow it in **Processing queue**, review it in **Needs review**, then save it from **Approved**.
 
-If the browser doesn’t open, visit [localhost:5000](http://localhost:5000). For manual dependency setup, [see the setup guide](docs/setup.md).
+No account or API key is required for local clipping. If the browser doesn't open, use the address printed by Start EzProp. The default is [localhost:5000](http://localhost:5000).
+
+**Port busy?** If EZProp is already open, the launcher takes you to it. If another app owns the port, choose **Find another port**. See the [port troubleshooting steps](docs/setup.md#if-the-port-is-busy) or open [README.txt](README.txt) for a plain-text quick start.
+
+<details>
+<summary>Clone with Git instead</summary>
+
+Install [Git for Windows](https://git-scm.com/downloads/win) if needed, then run:
+
+```powershell
+git clone https://github.com/TrueArya/EZProp.git
+cd EZProp
+```
+
+</details>
 
 ## Features
 
@@ -27,13 +37,63 @@ If the browser doesn’t open, visit [localhost:5000](http://localhost:5000). Fo
 | **Discover** | Browse public feeds, search video archives, and find publishers to follow. Existing results stay usable while archives refresh. Open **Publishers** for automatically discovered channels ranked by views on their most-viewed matching video. Follow channels to prioritize their new videos and linked article feeds in Home, with room for major news from other sources. |
 | **Generate** | Transcribe locally, set clip lengths and caption styles, and generate draft cuts without a ranking model. |
 | **Review** | Approve, reject, or restore cuts before exporting. Check captions and context before sharing. |
-| **Export** | Save vertical, square, or landscape video, with separate SRT captions when configured. In **Approved**, use **Export batch** to save selected existing renders, optional SRTs, and a post-copy sheet to a new local folder. |
+| **Export** | Save MP4s in five shapes, with optional separate SRT captions. In **Approved**, use **Export batch** to save selected existing renders, optional SRTs, and a post-copy sheet to a new local folder. |
 
-**Optional tools:** Run **EZProp Optional Tools.cmd** for NVIDIA speaker colors, YouTube import support, or Ollama ranking. The Qwen model is a separate download with its own commercial-use terms. [See the notices](docs/notices.md).
+**Core-only Windows beta:** Setup installs only the essentials, and Basic ranking does not use Ollama or Qwen. The beta does not ship or install NVIDIA speaker-color tools, Kokoro voice packs, or Deno/Node. On a clean PC, use standard captions, Windows narration, and authorized MP4 uploads or supported direct media links. YouTube link imports require a compatible runtime already installed outside this beta. Existing tools and user data are left alone. [See setup and known limits](docs/setup.md).
+
+## Test-branch additions
+
+- Optional Buffer sign-in can use a public HTTPS callback. See the [Buffer setup guide](docs/buffer-connect.md). Personal keys remain a separate option.
+- Create video's stock image search includes The Met's CC0 Open Access collection as well as Wikimedia Commons. Imported media retains its source credit.
+- **Shared research: private setup.** Set a separate read-only approved snapshot and a private contribution inbox. Enable contribution and auto-share consent inside EZProp. The branch does not include a live storage URL, keys, or user data.
+- **About EZProp → Patch Notes** shows the notes packaged with this build. It does not show private planning notes.
+- The optional **Qwen model pack** is separate. The test branch does not put model weights in Git or enable a model automatically. See [Qwen setup](docs/qwen-model-pack.md).
+
+## Output formats
+
+Choose aspect ratio and resolution in Add video (or Settings for new clips), Approved → Export MP4, or Create video → Export. Choose 9:16, 16:9, 1:1, 4:5 or 4:3, from 480p through 2160p. The menu shows actual pixels for each shape. The question marks beside both settings suggest when to use each option. High resolutions take longer and cannot restore missing source detail. Batch export copies existing renders without changing their dimensions.
+
+## Optional Buffer draft export
+
+Open **Settings > Buffer draft export**. Both choices are visible:
+- **Connect Buffer:** Sign in and approve access when this installation has a secure sign-in address.
+- **Enter an API key:** Paste your own key in the masked field. Choose your workspace and channels.
+  The key stays in this tab's session; it is not written to disk. Use **Disconnect Buffer** to clear it.
+
+Choose connected YouTube Shorts, Instagram Reels, or Facebook Page Reels channels. In a video's **Publishing queue**, approve and render a clip, then select one
+clip and destination. Or open an approved clip's **Export MP4**, generate a preview, and choose **Send to Buffer** to send that exact export. **Send one draft to Buffer** uploads the MP4 and caption without
+scheduling or posting it. In **Create video**, render a current preview and open **Buffer draft export** under Preview to send it as an unscheduled draft with its media credits. Only the MP4 and post text are sent; download separate SRT files if needed. Twitch isn't part of this workflow.
+
+**For your own PC (default port 5000):** Create a dedicated personal key in
+[Buffer > Settings > API](https://publish.buffer.com/settings/api). Turn off every
+permission except:
+
+- `account:read`: find your Buffer workspace and connected channels.
+- `assets:write`: upload the video you choose.
+- `posts:write`: create the draft. Buffer grants broader post and queue access under
+  this permission; EZProp uses it only to create unscheduled drafts.
+
+Do not paste a key into chat or include it in GitHub or a release. For an optional persistent
+local setup instead of the tab-only form, keep the key in your private local `.env`. Set `BUFFER_DRAFTS_ENABLED=true`, `BUFFER_API_KEY`, `BUFFER_ORGANIZATION_ID`,
+and the channel ID for each destination you choose (see `.env.example`). Restart
+EZProp. A personal key is for your own installation; don't share it with other users.
+It does not require a new port or a local certificate.
+
+**For an app other people connect to:** use a public
+[Buffer App Client](https://developers.buffer.com/guides/building-apps.html) with the same
+three permissions. Register the exact HTTPS callback for the EZProp origin (see
+`.env.example`). For local testing, bind HTTPS only to localhost. Standard local HTTP
+does not handle OAuth. Tokens stay in memory and expire; reconnect when needed.
+
+## Trash retention
+
+In **Settings → Trash and rejected clip cleanup**, you can opt in to permanent deletion after 14 days in EZProp Trash. Existing items with no recorded Trash date get a new 14-day grace period. Cleanup runs while the local app is open and the queue is idle. Exported files and connected services are not touched.
 
 ## Updating
 
-Close EZProp and make sure no clip jobs are running, then run `git pull` from your EZProp folder. Start the app again. Keep `data/`, `.env`, and `.streamlit/secrets.toml`; these are local files and aren’t part of the repository. Compatible toolkits are reused.
+For packaged Windows installs, use **Settings → EZProp updates → Check for updates**. If a newer signed release is available, EZProp restarts to install it only when no jobs are queued or running. Your projects and settings stay in place. Pre-releases, drafts and files from a branch are not installed by this button.
+
+For Git checkouts, close EZProp and make sure no clip jobs are running, then run `git pull` from your EZProp folder. Start the app again. Keep `data/`, `.env`, and `.streamlit/secrets.toml`; these are local files and aren’t part of the repository. Compatible toolkits are reused.
 
 ## Project layout
 
@@ -43,38 +103,62 @@ Close EZProp and make sure no clip jobs are running, then run `git pull` from yo
 - `docs/`: setup and third-party notices
 - `tests/`: regression tests (run `.\.venv\Scripts\python.exe tests\run_tests.py` after [manual dependency setup](docs/setup.md))
 
-Your footage stays on the PC with the default local providers. Public discovery and first-run downloads use the internet. Hosted transcription or publishing requires separate setup. Read the [privacy and attribution notes](docs/notices.md) before sharing clips.
+Your imported videos, audio and images stay on the PC with the default local providers. Create video uses temporary per-user local files while rendering; download the exports you want to keep. Public discovery and first-run downloads use the internet. Hosted transcription or publishing requires separate setup. Read the [privacy and attribution notes](docs/notices.md) before sharing clips.
 
 ### Social suggestions in Needs review
 
 Edit the suggested title, caption, and optional hashtags independently. Use **Save edits** to keep a draft, or **Approve** to keep the text with the clip. These fields do not change video subtitles or publish anything. If you post manually, copy the fields you want to use.
 
-While EZProp is open in desktop mode, a background task targets **100 distinct public short-video posts per rolling 12 hours**.
+While EZProp is open in desktop mode, a background task targets **200 distinct public short-video posts per rolling 12 hours**.
 Discover shows the real count, by platform. It samples YouTube Shorts and uses the public Dailymotion and PeerTube search APIs. Optional [Twitch Clips](https://dev.twitch.tv/docs/api/reference/clips) sampling
 uses a Twitch developer app access token and up to six broadcaster IDs configured in your local
 `.env` (see `.env.example`). No account cookies, clips, or chat are collected. View counts are available
 on Twitch Clips; likes and dislikes are not provided by this endpoint. Twitch research is limited to
-a small share of the automatic 100-post target and considers only observations from the last 12 hours.
+a small share of the automatic 200-post target and considers only observations from the last 12 hours.
 Keep the credentials local. If it stops fetching samples, check the token and channel IDs.
 
-For Instagram Reels, Facebook Reels, Twitch Clips and Rumble, **Discover > Research coverage and
+For Instagram Reels, Facebook Reels, Twitch Clips, Kick Clips and Rumble, **Discover > Research coverage and
 observations** accepts a local metadata CSV with records you have permission to use. Meta's
 [Insights APIs](https://developers.facebook.com/docs/insights/overview/) require the appropriate account or
-Page access; the import is not a crawler or a platform-wide trend feed. Rumble imports are likewise manual.
+Page access; the import is not a crawler or a platform-wide trend feed. Kick Clips and Rumble Shorts use authorized CSV imports only. Their public links appear in Research coverage; no streaming accounts or unofficial endpoints are used.
 Use the on-screen header, timezone-aware publication times, and 8–180 second clips posted within the
 last 14 days. Enter only actual aggregate counts; leave missing metrics blank. Imports replace the
 previous upload, stay local and separate from the automatic quota, and can be cleared in Discover.
 It analyzes title length, description presence and length, visible hashtags, and available engagement, without downloading any footage.
-It retries below-target windows, but availability or the app being closed can leave the count below target.
+It starts on launch if that UTC slot has not run and samples small batches every two hours, anchored at 00:00 UTC. Closed time isn't backfilled. Availability or time spent closed can leave the count below target. **Discover → Research library** shows the local counts and the read-only shared summary.
 The local cache keeps up to 14 days of public post IDs, dates, hashtags, reach counts, and writing-style summaries, not the original titles, captions, or videos. It does not send your clip text, files, or account data to YouTube. Relevant hashtags are drawn from this sample, ranked using publisher coverage, frequency, recency, public reach, and observed view growth when repeat measurements are available. These are **sample-based suggestions**, not real-time or cross-platform trend rankings. If no relevant tag has enough data, the field stays blank. Set EZPROP_SHORTS_RESEARCH=0 in your .env file and restart to turn off this research. Hosted mode leaves it off.
 
-On the desktop Home page, **Try a sample** opens a credited [Alexander film clip on YouTube](https://www.youtube.com/watch?v=pRSaSwbiMhE) in Add video. It is linked, not bundled. **Try offline sample** keeps the original built-in recording available without an internet connection.
+On the desktop Home page, **Try a sample** opens the original offline practice video. **Watch film example**
+links to the previous film example for viewing only; its reuse rights are not verified.
+
+### Health & Medicine and media reuse
+
+Open **License Info** near **Settings** in the sidebar for a plain-English guide to stock licenses,
+crediting media, and the rules for selected Discover sources.
+
+**Discover > Public feeds** and **Video archives** both offer a **Health & Medicine** topic. Public feeds links to FDA MedWatch, UK MHRA alerts, European Medicines Agency updates,
+official FDA videos, and external PubMed searches and medicine references. Alerts, articles and YouTube copies
+are link-only. Individually reviewed downloads, starting with the [FDA FASTER Act toolkit](https://www.fda.gov/food/food-allergies/faster-act-social-media-toolkit),
+can be imported from the publisher's original file into **Create video** as scene visuals. Silent visuals do not
+go through speech-based clipping. Keep the health context, date, and credit when sharing.
+A study lead or regulatory listing is not medical advice or permission to reproduce the source.
+
+**Use this video** checks for an audio track on supported public links. Videos with audio go to **Add video**;
+video-only links go to **Create video**. When a check cannot verify the tracks, **Add video** keeps the link
+and explains the uncertainty. The audio check does not download the video or verify its reuse rights.
+
+The rest of Discover, Today's Snapshot, video archives, movie clips and followed publishers are public
+discovery leads, not a licensed media library. The app does not verify reuse rights for those items,
+external videos or user uploads. Verify the rights for your intended use before clipping or publishing.
+For licensed stock, use **Create video > Discover** and review the individual Commons source and license:
+Public Domain, CC0, or CC BY (attribution required). Check credit requirements and any additional restrictions.
+
 
 Discover features a rotating selection of Westerns, war films, and heroic epics such as Troy. In **Movie clips**, see the wider mix or search by film, character, or theme. These are film portrayals, not historical sources. Watching opens the original upload; importing is explicit. Check reuse rights before sharing an edit.
 
 ### Picker learning
 
-Open **How it works** in the EZProp sidebar for both workflows, learning requirements, and privacy details.
+Open **About EZProp** in the sidebar. **How it works** covers the workflows and picker, **License Info** explains reuse, and **Privacy Notice** explains what stays local and when data is shared.
 - **Clip a recording:** Home or Discover → Add video → Processing queue → Needs review → Approved → Export. Home shows review and queue shortcuts when there is work waiting. Use **Filter by video** when a clip list contains multiple sources.
 - **Make an original video:** Create video → Storyboard → Scenes and narration → Preview and download.
 
@@ -101,9 +185,15 @@ Start EZProp checks for signed app-only releases once a trusted publisher key
 is installed. If there is no trusted update or the network is unavailable, it
 opens the installed build. See [startup update setup](docs/startup-updates.md).
 
+In **Discover > Research library**, **Reset quota** beside the 12-hour public clip count starts a fresh 200-clip allowance and queues one extra batch without deleting any findings or shifting the regular UTC schedule. One reset is available every two hours.
+
+### Study actual clips on this PC
+
+The usual background research batch also watches up to 20 reusable Wikimedia Commons clips when enough new ones are available. It runs once per two-hour UTC slot while EZProp is open. It samples frames and sound across the clip and uses the verified local speech model, when installed, to check the first 16 seconds for spoken openings. It keeps up to 200 local measurement summaries, not footage or transcripts. This does not fetch video from TikTok, Facebook, or YouTube, count toward the public-stat quota, share observations, infer watch time, or change editing defaults.
+
 ### Shared research library
 
-Turn on **Research library** under **Settings → General**, then open **Discover → Research library**. EZProp builds a rolling 180-day reference from supported public research scans, separate from your projects, reviews, and CSV imports. Prepare contributions only for public observations you're allowed to redistribute. Downloads and trusted-bundle imports are opt-in; nothing is sent automatically.
+**Use shared research** is on by default when a trusted snapshot is available. **Contribute public research** is off by default. Enable it only if you want EZProp to keep eligible public observations for contributions. In **Discover → Research library**, explicitly download each bundle or send it to a configured submissions folder for curator review. Your projects, reviews, and CSV imports stay out. Auto-share is off by default. The separate Auto-share switch can send only eligible future observations for the platforms and private submissions folder you approve.
 
 Curators can merge bundles and deliver an approved starter pack to new installations. The picker only uses recent shared samples as a weak fallback when local research is insufficient. See [shared research setup](docs/research-library.md).
 
@@ -112,12 +202,9 @@ Curators can merge bundles and deliver an approved starter pack to new installat
 Choose **Create video** in the sidebar. Try the example, or paste a short script (one scene per
 line). A topic alone starts an editable outline; it does not generate facts. Reorder or edit up to
 six scenes. Add your own JPG/PNG/MP4 (20 MB per file) or use the built-in title cards. Scene
-videos are muted; an optional local MP3/WAV supplies low-volume background music.
+videos are muted. The **Audio** tab lets you find reusable music and sounds on Wikimedia Commons, upload MP3/WAV/Ogg (up to 10 MB), or record in your browser. Choose one background audio source and set its volume, timing, and fades. Recordings stay on your PC.
 **Narration voice** lets you pick an English narrator and hear a short sample.
-For natural voices, run **EZProp Optional Tools.cmd** and choose **5. Natural narration**.
-Choose Heart, Sarah, Michael, or Fenrir, with Natural, Calm (slower), or Upbeat (faster) delivery.
-The download is optional, runs without admin rights, and does not ship with EZProp. After setup, scripts
-stay on your PC. Windows default remains available without the voice pack.
+Windows narration is included through your PC's built-in voice. The clean beta does not install a neural voice pack, and narration scripts stay on your PC.
 
 **Render preview** uses the selected voice and FFmpeg, with narration captions burned in
 or as a separate SRT. Download the previewed MP4; drafts are session-only and never published.
@@ -129,7 +216,7 @@ for non-copyright restrictions. Copy the ready-to-paste credits into your post d
 include the downloaded credit text when sharing. The credits retain the author, source, license,
 available notices, and edits EZProp applied. CC BY exports ask you to confirm you’ll include
 them. An optional eight-second end card per source is off by default and does not replace the
-full clickable links. Videos without Commons media get no stock credits.
+full clickable links. Exports without credited stock get no stock credits.
 
 
 **Timeline:** Drag scenes in the Video row to reorder them, or use the scene's Move up/Move down
@@ -140,15 +227,21 @@ captions**, bring one MP3/WAV voice track and one UTF-8 SRT track. Drag their se
 their start times, or enter exact offsets under the upload controls. Imported audio mixes with
 narration; overlapping captions show both texts. Imported tracks play only through the last
 scene (add a scene or extend its duration if needed). Choose Burned in or Separate SRT to output
-captions. The Music row shows its placement
-window; set its start and end under Optional background music.
+captions. Turn on **Auto-generate captions from imported voice** to transcribe the audio locally using the installed speech model. These captions follow the imported voice. You can also bring your own SRT. Set the Music row's placement in **Audio**.
 
 **Scene editing:** Set a minimum scene duration to hold the picture longer than narration or
 make a silent scene (blank narration, at least 0.5 seconds). Trim video sources using Clip in and Clip out. Choose Fit inside to keep the
-whole picture or Fill frame for a centered crop. Each scene after the first can start with a cut,
-crossfade, dip to black, or slide; choose a transition length for the project. Transitions affect
-picture only so they do not cut words or shift captions. Short source clips hold their last frame.
+whole picture or Fill frame for a centered crop. In **Timing, framing & transition**, pick a scene
+entrance or exit: cut, crossfade, dip to black, slides, wipes, or circle close. Hover or focus a label
+to preview it. An explicit exit overrides the next entrance; the last exit uses black. Set project
+transition duration in **Export settings**. Effects do not shift audio or captions. Short clips hold their last frame.
 
 For **Burned in** captions, open **Caption style** to set font, size, color, outline, and position.
 Separate SRT keeps timing and text but does not carry those styles. Optional music can fade in and
 out. Any change invalidates the old preview; render again before downloading.
+
+Discover keeps source links for Fox News, Fox Business, ReasonTV, Al Jazeera English,
+Ligonier Ministries, American Battlefield Trust, Historic Royal Palaces, CBN News,
+One America News Network, Movieclips, Focus Features, AP, Reuters, Open Yale Courses, and the
+UN Audiovisual Library of International Law, without the one-click
+video import button. This is a discovery UI rule, not a determination of a license.

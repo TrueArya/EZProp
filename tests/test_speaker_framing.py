@@ -2,10 +2,26 @@ import unittest
 
 import numpy as np
 
-from speaker_framing import SAMPLE_FPS, Face, crop_needs_wide, face_tracks, picture_band, speaker_cuts
+from speaker_framing import SAMPLE_FPS, Face, LastFrameFaces, crop_needs_wide, face_tracks, picture_band, speaker_cuts
 
 
 class SpeakerFramingTest(unittest.TestCase):
+    def test_static_frames_reuse_detection_but_preserve_timeline(self):
+        calls = []
+
+        def detect(rgb):
+            calls.append(int(rgb[0, 0, 0]))
+            return [Face(0.25 if calls[-1] == 0 else 0.75, 0.42, 0.12, 0.1)]
+
+        scan = LastFrameFaces(detect)
+        first = np.zeros((2, 2, 3), dtype=np.uint8)
+        changed = first.copy()
+        changed[0, 0, 0] = 1
+        frames = [first, first.copy(), changed, changed.copy(), first.copy()]
+        observations = [scan(frame) for frame in frames]
+        self.assertEqual(calls, [0, 1, 0])
+        self.assertEqual([faces[0].x for faces in observations], [0.25, 0.25, 0.75, 0.75, 0.25])
+
     def test_cuts_between_speakers_despite_detection_order_and_a_brief_reaction(self):
         frames = 5 * SAMPLE_FPS
         observations = []

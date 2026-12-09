@@ -51,7 +51,7 @@ def validate(profile, delivery):
 def neural_speak(lines, work, profile, delivery, *, checking=False):
     validate(profile, delivery)
     if profile == WINDOWS or (not checking and not ready()):
-        raise ValueError("Natural voices aren't installed. Use EZProp Optional Tools or select Windows default.")
+        raise ValueError("Natural voices aren't installed. Select Windows default.")
     root = pack_root()
     try:
         result = subprocess.run(
@@ -64,7 +64,7 @@ def neural_speak(lines, work, profile, delivery, *, checking=False):
         raise ValueError("Natural narration could not start. Retry or select Windows default.") from exc
     if result.returncode:
         logging.warning("Natural voice process failed (exit %s)", result.returncode)
-        raise ValueError("Natural narration could not render. Check the voice pack in EZProp Optional Tools or select Windows default.")
+        raise ValueError("Natural narration could not render. Select Windows default.")
 
 
 def sample(profile, delivery, windows_speak):

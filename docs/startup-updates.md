@@ -2,7 +2,7 @@
 
 A normal Start EzProp launch checks TrueArya/EZProp GitHub Releases **only** if
 a publisher key verified out of band is saved beside the launcher as
-ezprop-release-public.xml. Optional Tools, core setup commands, Git worktrees,
+ezprop-release-public.xml. Core setup commands, Git worktrees,
 and already-running app instances skip the updater. The launcher does not
 download or trust a key supplied in the same release it is verifying.
 
@@ -20,6 +20,10 @@ data, the signing key, updater, launch/bootstrap files, or dependency
 manifests. Include src/app.py, src/server.py and README.md. A build that needs
 a different dependency lock uses manual setup instead of changing packages
 under a working installation.
+
+The core-only beta also changes setup and removes the optional toolkit launcher.
+Use the new source ZIP or update the Git checkout to get those bootstrap changes.
+An app-only signed update will not replace an older launcher or remove installed tools.
 
 The updater verifies the signature, downloads the exact versioned ZIP, checks
 its hash and file names, stages and compiles Python files, then replaces

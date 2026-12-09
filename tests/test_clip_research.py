@@ -22,6 +22,7 @@ class ClipResearchTest(TestCase):
         self.assertIsNone(_public_record("Dailymotion", "long", "x", "Long", "", 900, now, 10, 0, now))
 
     def test_quota_counts_metadata_from_multiple_platforms_and_ignores_repeats(self):
+        self.assertEqual(TARGET, 200)
         now = 1800000000
         def group(platform, count):
             return [{"id": f"{platform}:{k}", "platform": platform, "channel": "example",
@@ -33,7 +34,7 @@ class ClipResearchTest(TestCase):
             path = Path(tmp)/"quota.json"
             self.assertEqual(quota_cycle(path, threading.Event(), now, sources=sources, youtube=youtube), TARGET)
             cache = read_cache(path)
-            self.assertEqual(report(cache,now)["platforms"], {"Dailymotion":40,"PeerTube":30,"YouTube Shorts":30})
+            self.assertEqual(report(cache,now)["platforms"], {"Dailymotion":40,"PeerTube":30,"YouTube Shorts":TARGET-70})
             self.assertEqual(report(cache,now+WINDOW)["total"], 0)
             self.assertEqual(len({p["id"] for p in cache["posts"]}), TARGET)
             self.assertEqual(cache["quota_version"],1)
@@ -83,6 +84,21 @@ class ClipResearchTest(TestCase):
                 parse_observations(import_data.replace(",300,", f",{invalid},").encode(), now)
         with self.assertRaises(ValueError):
             parse_observations(import_data.replace("rmb001", "https://bad.example").encode(), now)
+
+    def test_streaming_observations_all_use_local_import_without_filling_live_quota(self):
+        now = 1800000000
+        stamp = datetime.fromtimestamp(now-60, timezone.utc).isoformat()
+        header = "platform,id,publisher,published_at,duration_seconds,views,likes,comments"
+        records = "\n".join(f"{site},clip001,Creator,{stamp},30,123,," for site in
+                            ("Twitch Clips","Kick","Rumble","Kick Clips"))
+        observations = parse_observations(f"{header}\n{records}".encode(),now)
+        result = report({"supplemental":observations},now)
+        self.assertEqual(result["imported"],{"Twitch Clips":1,"Kick Clips":1,"Rumble":1})
+        self.assertEqual(result["total"],0)
+        self.assertEqual(result["metrics"]["Kick Clips"]["likes"],0)
+        self.assertTrue(all(row["source"]=="local_import" for row in observations))
+        from research_library import public_row, today
+        self.assertTrue(all(public_row(row,today(now)) is None for row in observations))
 
     def test_twitch_only_uses_fixed_read_endpoint_and_does_not_collect_clip_text(self):
         now = 1800000000

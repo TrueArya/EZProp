@@ -36,6 +36,17 @@ class CommonsSearchTest(TestCase):
                     "https://upload.wikimedia.org/wikipedia/commons/%2e%2e/x"):
             self.assertIsNone(_media_url(bad))
 
+    def test_met_requires_explicit_public_domain_an_official_image_and_attribution(self):
+        from creator_stock import _met_item
+        image = {"title":"Vase", "objectID":42, "isPublicDomain":True, "artistDisplayName":"Test Artist",
+                 "primaryImageSmall":"https://images.metmuseum.org/CRDImages/as/web-large/vase.jpg"}
+        item = _met_item(image, 42)
+        self.assertIn("Met Open Access", item.credit())
+        self.assertEqual(item.license, "CC0")
+        self.assertIsNone(_met_item({**image, "isPublicDomain":False}, 42))
+        self.assertIsNone(_met_item({**image, "primaryImageSmall":"https://images.metmuseum.org/CRDImages/%2e%2e/a.jpg"},42))
+        self.assertIsNone(_met_item({**image, "primaryImageSmall":"https://images.metmuseum.org.example/CRDImages/a.jpg"},42))
+
     def test_video_format_and_size(self):
         fixture=page()
         fixture["title"]="File:test.webm"
@@ -63,7 +74,7 @@ class CommonsCreateAppTest(TestCase):
             self.assertFalse(app.exception)
             app.button(key="create-example").click().run()
             app.text_input(key="create-stock-query").set_value("A useful scene")
-            next(w for w in app.button if w.label=="Search Commons").click().run()
+            next(w for w in app.button if w.label=="Search reusable media").click().run()
             ids=app.session_state["create-scenes"]
             app.selectbox(key="create-stock-target").select(ids[1]).run()
             app.button(key="create-use-stock").click().run()
