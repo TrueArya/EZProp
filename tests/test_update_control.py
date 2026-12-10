@@ -115,6 +115,7 @@ except KeyboardInterrupt:
 print("returned to launcher handoff", flush=True)
 """
         run = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True,
+                             cwd=Path(__file__).resolve().parents[1] / "src",
                              timeout=12, creationflags=subprocess.CREATE_NO_WINDOW)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertIn("shutdown hook ran", run.stdout)

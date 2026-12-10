@@ -99,6 +99,110 @@ class CreatorTimelineTest(TestCase):
             self.assertTrue(app.number_input(key="create-audio-2-end"))
             self.assertFalse(app.exception)
 
+    def test_scene_picker_preserves_edits_and_current_preview(self):
+        from streamlit.testing.v1 import AppTest
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
+            "EZPROP_LOCAL": "1", "EZPROP_SERVER": "1", "EZPROP_STORAGE": tmp, "EZPROP_SHORTS_RESEARCH": "0",
+        }), patch("workspace.DATA", Path(tmp) / "projects"), patch("creator_timeline._timeline", return_value=None):
+            app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "src" / "app.py"))
+            app.session_state["page"] = "Create video"
+            app.run()
+            first, second = app.session_state["create-scenes"]
+            app.text_input(key=f"create-title-{first}").set_value("My opening")
+            app.number_input(key=f"create-hold-{first}").set_value(1.0)
+            app.run()
+            app.selectbox(key="create-scene-picker").set_value(second).run()
+            self.assertEqual(app.session_state["create-selected"], second)
+            self.assertFalse(app.checkbox(key="create-show-all-scenes").value)
+            focus_styles = [el.proto.body for el in app.get("html")]
+            self.assertTrue(any(f".st-key-creator-scene-{first} {{ display: none; }}" in body for body in focus_styles))
+            app.checkbox(key="create-show-all-scenes").check().run()
+            self.assertFalse(any(f".st-key-creator-scene-{first} {{ display: none; }}" in el.proto.body for el in app.get("html")))
+            self.assertEqual(app.session_state["create-selected"], second)
+            self.assertEqual(app.text_input(key=f"create-title-{first}").value, "My opening")
+            app.number_input(key=f"create-hold-{second}").set_value(1.0).run()
+            if not shutil.which(os.getenv("FFMPEG", "ffmpeg")):
+                self.skipTest("FFmpeg is required for real preview verification")
+            self.assertTrue(app.toggle(key="create-auto-preview").value)
+            self.assertTrue(any("Preview will update automatically" in item.value for item in app.caption))
+            pending = app.session_state["create-preview-pending"]
+            app.session_state["create-preview-pending"] = (pending[0], 0)
+            app.run()
+            before = app.session_state["create-preview"][1]
+            self.assertTrue((before / "video.mp4").is_file())
+            app.selectbox(key="create-scene-picker").set_value(first).run()
+            self.assertTrue(app.button(key="create-render").disabled)
+            app.number_input(key=f"create-hold-{first}").set_value(.5).run()
+            self.assertTrue(any("Preview will update automatically" in item.value for item in app.caption))
+            self.assertFalse(app.get("download_button"))
+            pending = app.session_state["create-preview-pending"]
+            app.session_state["create-preview-pending"] = (pending[0], 0)
+            app.run()
+            self.assertEqual(app.session_state["create-preview"][2], 1.5)
+            self.assertFalse(before.exists())
+            self.assertFalse(app.exception)
+
+    def test_auto_preview_paces_edits_and_does_not_retry_failed_inputs(self):
+        from streamlit.testing.v1 import AppTest
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
+            "EZPROP_LOCAL": "1", "EZPROP_SERVER": "1", "EZPROP_STORAGE": tmp, "EZPROP_SHORTS_RESEARCH": "0",
+        }), patch("workspace.DATA", Path(tmp) / "projects"), patch("creator_timeline._timeline", return_value=None):
+            app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "src" / "app.py"))
+            app.session_state["page"] = "Create video"
+            app.run()
+            first, second = app.session_state["create-scenes"]
+            with patch("video_creator_panel.monotonic", return_value=100) as clock, patch(
+                "video_creator_panel.build", side_effect=ValueError("Fixture cannot render")
+            ) as render:
+                for scene in (first, second):
+                    app.number_input(key=f"create-hold-{scene}").set_value(1.).run()
+                pending = app.session_state["create-preview-pending"]
+                clock.return_value = 101
+                app.number_input(key=f"create-hold-{first}").set_value(1.5).run()
+                self.assertGreater(app.session_state["create-preview-pending"][1], pending[1])
+                clock.return_value = 102
+                app.run()
+                render.assert_not_called()
+                clock.return_value = 103
+                app.run()
+                render.assert_called_once()
+                app.run()
+                render.assert_called_once()
+                self.assertTrue(any("Fixture cannot render" in item.value for item in app.error))
+                self.assertFalse(app.get("download_button"))
+                app.toggle(key="create-auto-preview").set_value(False).run()
+                app.number_input(key=f"create-hold-{first}").set_value(2.).run()
+                clock.return_value = 200
+                app.run()
+                render.assert_called_once()
+                app.button(key="create-render").click().run()
+                self.assertEqual(render.call_count, 2)
+                self.assertFalse(app.exception)
+
+    def test_video_trim_controls_are_outside_advanced_settings(self):
+        from streamlit.testing.v1 import AppTest
+
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
+            "EZPROP_LOCAL": "1", "EZPROP_SERVER": "1", "EZPROP_STORAGE": tmp, "EZPROP_SHORTS_RESEARCH": "0",
+        }), patch("workspace.DATA", Path(tmp) / "projects"), patch("creator_timeline._timeline", return_value=None):
+            app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "src" / "app.py"))
+            app.session_state["page"] = "Create video"
+            app.run()
+            first, second = app.session_state["create-scenes"]
+            app.session_state["create-split-visuals"] = {first: Media("source.mp4", b"test")}
+            app.run()
+            start = app.number_input(key=f"create-in-{first}")
+            end = app.number_input(key=f"create-out-{first}")
+            self.assertEqual((start.label, end.label), ("Trim start (seconds)", "Trim end (seconds)"))
+            for popover in app.get("popover"):
+                self.assertNotIn(start.key, [item.key for item in popover.get("number_input")])
+                self.assertNotIn(end.key, [item.key for item in popover.get("number_input")])
+            start.set_value(.2)
+            end.set_value(.8)
+            app.selectbox(key="create-scene-picker").set_value(second).run()
+            self.assertEqual(app.session_state["create-split-specs"][first][4:6], (.2, .8))
+            self.assertFalse(app.exception)
+
     def test_video_probe_and_all_audio_lanes_survive_real_export(self):
         if not all(shutil.which(os.getenv(name.upper(),name)) for name in ("ffprobe", "ffmpeg")):
             self.skipTest("FFmpeg and FFprobe required")

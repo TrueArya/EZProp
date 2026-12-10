@@ -1,5 +1,18 @@
 # EZProp research library
 
+## Run research now
+
+In **Discover > Research Library**, **Research Clips** queues up to half the
+remaining public-clip allowance, rounded down (49 left means up to 24).
+It does not reset the quota or move the scheduled research slots.
+
+**Limitless research** bypasses only EZProp's local clip quota. It runs paced
+batches of up to 34 public observations and waits at least one minute between
+batches. Source restrictions, permissions, and sharing settings still apply.
+Select **Stop**, or close EZProp, to end the run. Source availability can make
+any batch finish below its target. This is public metadata research, not a
+promise to watch or download every video.
+
 ## On your PC
 
 **Settings → General → Use shared research** is on by default. It reads any
@@ -116,3 +129,66 @@ clip fingerprints for deduplication by the curator; no audio, video, transcript,
 or personal findings are included. The owner keeps the detailed curator data
 private and publishes only the versioned aggregate count. This format does not
 share local reports across devices; each device sees its own findings.
+
+## Curator Review on the enrolled Windows PC
+
+In **Discover > Research Library**, open **Curator Review (owner only)**.
+Choose **Refresh private inbox**, select a submission, and click
+**Summarize submission**. The summary shows the eligible unique clips by
+platform, the latest observation date, and how many clips are new to the local
+approval ledger. Older or invalid records cannot be approved.
+
+Select only platforms for which you have verified permission to share aggregate
+metadata. Approve selected platforms, or reject the submission. These decisions
+stay on the curator PC and do not delete Cloudflare objects. Use one curator PC,
+back up its private ledger, and archive reviewed inbox objects if the cloud inbox
+fills. Do not copy the curator enrollment or ledger to a source archive.
+
+**Publish approved research** is a separate, confirmed action. It requires the
+updated Worker and a reader connection to the same gateway. It shares only the
+approved total and aggregate patterns, and will not overwrite an unexpected
+cloud total. Legacy gateways can still accept count-only contributions.
+
+## How EZProp learns from shared research
+
+At **Discover > Research Library > Share clip info**, the consent covers
+compact editing signals for eligible public clips. Already-enabled auto-share
+continues with its old fields until you confirm the new consent. Ordinary
+metadata is still accepted when the updated gateway is unavailable. Authorized
+contributors can optionally pair a local example with a matching public clip ID
+using the CSV in the same sharing controls. Footage and transcripts stay local.
+
+The curator reviews contributions and approves platforms as before. EZProp
+deduplicates approved clips across users in the private curator ledger. It
+compares higher- and lower-view bands within platform, creator group, and age
+range. A shared pattern needs at least 20 samples on each side and three
+platform/creator groups. One approved document includes the unique clip total and
+pattern numerators and denominators. It never returns clip fingerprints, creator
+groups, per-contributor results, links, recordings, or transcripts. Reader
+devices pull the approved summary automatically when shared research is on.
+
+There is no separate comparisons tab. Under **Curator Review**, use **Publish
+approved research** to preview and publish the compiled metadata with the updated Worker. Existing count-only readers still receive the same
+total. Unreviewed uploads cannot change the summary. The private ledger rotates
+pattern evidence after 28 days but keeps clip identities to deduplicate totals.
+
+A stronger threshold gates any suggestions: 60 measured clips on each side,
+five platform/creator groups, and a difference large enough to stand out from
+sampling noise. Even then, shared research is a small nudge for eligible
+Discover results, a clip-length preference within the requested range, or a
+suggestion in the Creator timeline. It is not model training, a promise of
+virality, or a reason to cut necessary context or rewrite saved projects.
+
+### Your contribution results
+
+New submissions from the Windows app include a random private receipt. Keep
+using the same installation and open **Discover > Research Library > Your
+contribution results** to check the receipt. Only the holder can retrieve the
+submission's platform and pattern counts, review state, and how many approved
+clips were new. Receipts are available from the service for 90 days; saved
+results remain on this PC. Older submissions made without a receipt cannot be
+linked retroactively. Review sends the private result without publishing the
+shared total. A failed return can be retried from Curator Review.
+
+The shared reader feed remains separate: it has approved totals and aggregate
+patterns only. It does not reveal individual contribution results or keys.

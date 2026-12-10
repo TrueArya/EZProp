@@ -48,7 +48,7 @@ Private research (optional)
 Go to Settings > Connect Cloudflare (also in Discover > Research Library).
 Enter the Worker URL and reader key from your operator. A contributor key is
 optional; sending stays off unless you opt in. Your findings stay on this
-device. Connected devices see only Total approved clips. No media, transcripts,
+device. Connected devices see the approved total and approved aggregate comparison counts. No media, transcripts,
 or research results belong in GitHub.
 
 
@@ -61,3 +61,8 @@ updater download. Keep your existing settings and data.
 On a device already set up by the research operator, Connect Cloudflare checks the connection in one click without asking for a key. Choose Manual setup on a new device. Neither action enables uploads.
 
 docs/patch-notes.txt  Changes and verification results
+
+Speaker colors (configured NVIDIA WSL installs): CPU is the default. Find the optional GPU compatibility check under Settings > General.
+
+For what changed in this source update, see docs/patch-notes.txt.
+In Create Video, Auto-preview updates after edits; turn it off to render manually.

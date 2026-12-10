@@ -21,7 +21,7 @@ from manual_layout import MANUAL_FRAMINGS, Panel, default_panels
 from subtitle_edits import revision as subtitle_revision
 from feeds import (
     ArchiveIndex, DiscoveryMetrics, Story, FEEDS, HEALTH_FEED_TYPES, HEALTH_TOPIC, HISTORY_FOCUSES,
-    RIGHT_LEANING_ARCHIVES, TOPICS, VIDEO_ARCHIVES,
+    RIGHT_LEANING_ARCHIVES, RIGHT_LEANING_FEED_PUBLISHERS, TOPICS, VIDEO_ARCHIVES,
     collect_feeds, collect_followed_feeds, collect_video_catalog, followed_articles, group_stories,
     publisher_source_only, rank_stories, reviewed_health_download, reviewed_health_stories, snapshot_details, snapshot_selection,
     story_source_only, with_video_metrics,
@@ -45,7 +45,7 @@ from pipeline import (
 from movie_discovery import CUSTOM as CUSTOM_MOVIE_TOPIC, FEATURED_GENRES, discover_movie_clips, mixed_movie_clips
 from publisher_articles import article_feed_url
 from xml.etree.ElementTree import ParseError
-from jobs import STAGE_LABELS, active_job, enqueue, list_jobs, restore_source, retry_job, trash_source, trashed_sources
+from jobs import STAGE_LABELS, active_job, enqueue, list_jobs, restore_source, retry_job, retry_needs_upload, trash_source, trashed_sources
 import buffer_connection
 import update_control
 from trash_retention import OPTION as TRASH_RETENTION_OPTION
@@ -429,7 +429,15 @@ def refresh_discover_metrics(ids, visible_count):
 
 
 def discover_ranked(stories, *, query=(), order="Top stories", offset=0):
-    base = rank_stories(stories, query=query, order=order)
+    stories=tuple(stories)
+    learned={}
+    if order == "Top stories":
+        from picker_learning import learning_enabled
+        from research_brain import active_rows, discovery_bias
+        if learning_enabled(DATA):
+            from social_suggestions import local_cache
+            learned=discovery_bias(stories,local_cache().get("posts",()),active_rows(DATA),video_id)
+    base = rank_stories(stories, query=query, order=order, learned=learned, prefer_youtube=True)
     # Fixed slice of the original ordering: a completed lookup cannot trigger
     # lookups for an ever-growing list or block the archive's background scan.
     store = discovery_metrics_cache()
@@ -444,7 +452,7 @@ def discover_ranked(stories, *, query=(), order="Top stories", offset=0):
         return base
     return rank_stories(
         (with_video_metrics(story, known[identifier]) if (identifier := store.identifier(story)) in known
-         else story for story in base), query=query, order=order,
+         else story for story in base), query=query, order=order, learned=learned, prefer_youtube=True,
     )
 
 
@@ -659,7 +667,7 @@ def automatic_publishers(followed):
     st.caption("YouTube movie and video channels refresh automatically. Rank uses each channel's most-viewed matching video, not lifetime channel views.")
     refresh = st.button("Refresh publishers", key="auto-publisher-refresh")
     rows, failed, loading = publisher_directory().get(refresh=refresh)
-    rows = ranked_publishers(rows, st.session_state.get("publisher_candidates") or ())
+    rows = ranked_publishers(rows, st.session_state.get("publisher-candidates-general") or ())
     if loading:
         st.caption("Looking for publishers on YouTube…")
     if failed:
@@ -687,23 +695,28 @@ def automatic_publishers(followed):
                 st.rerun()
 
 
-def publisher_panel(path, followed):
-    with st.expander("Find new publishers", key="publisher-finder-open", on_change="rerun", icon=":material/person_search:"):
-        if message := st.session_state.pop("publisher_action_error", None):
-            st.warning(message)
-        st.caption("Search YouTube channels by topic. Only follow the publishers you choose.")
-        with st.form("publisher-search"):
-            query = st.text_input("Topic or publisher name", max_chars=120,
-                                  placeholder="For example, archaeology documentaries")
-            quick, deep = st.columns(2)
-            submitted = quick.form_submit_button("Find publishers", type="primary")
-            deeper = deep.form_submit_button("Deep search", help="Try several versions of the topic for up to 40 channels. Takes longer.")
-            movies, videos = st.columns(2)
-            find_movies = movies.form_submit_button("Find movie publishers", help="Search a wider mix of film and studio channels. Topic optional.")
-            find_videos = videos.form_submit_button("Find video publishers", help="Search a wider mix of documentary, culture, and news channels. Topic optional.")
-        if submitted or deeper or find_movies or find_videos:
-            st.session_state.pop("publisher_candidates", None)
-            st.session_state.pop("publisher_search_summary", None)
+def publisher_panel(followed, kind="general"):
+    title, label, placeholder = {
+        "general": ("Find new publishers", "Topic or publisher name", "Try archaeology documentaries"),
+        "video": ("Find video publishers", "Video topic (optional)", "Try archival interviews"),
+        "movie": ("Find movie publishers", "Film genre or topic (optional)", "Try classic Westerns"),
+    }[kind]
+    candidates_key = f"publisher-candidates-{kind}"
+    summary_key = f"publisher-search-summary-{kind}"
+    with st.expander(title, key=f"publisher-finder-{kind}", on_change="rerun",
+                     icon=":material/person_search:"):
+        with st.form(f"publisher-search-{kind}"):
+            query = st.text_input(label, max_chars=120, placeholder=placeholder)
+            deeper = False
+            if kind == "general":
+                quick, deep = st.columns(2)
+                submitted = quick.form_submit_button("Find publishers", type="primary")
+                deeper = deep.form_submit_button("Deep search", help="Try several versions of the topic for up to 40 channels. Takes longer.")
+            else:
+                submitted = st.form_submit_button(title, type="primary")
+        if submitted or deeper:
+            st.session_state.pop(candidates_key, None)
+            st.session_state.pop(summary_key, None)
             try:
                 with st.spinner("Looking for publishers on YouTube"):
                     exclusions = dict(
@@ -711,26 +724,26 @@ def publisher_panel(path, followed):
                         excluded_ids=tuple(item.channel_id for item in followed),
                         excluded_handles=tuple(channel for _, channel in VIDEO_ARCHIVES.values()),
                     )
-                    if find_movies or find_videos:
-                        result = themed_discover_publishers("movie" if find_movies else "video", query, **exclusions)
+                    if kind != "general":
+                        result = themed_discover_publishers(kind, query, **exclusions)
                         candidates = result.publishers
-                        st.session_state["publisher_search_summary"] = (result.searches, result.failures)
+                        st.session_state[summary_key] = (result.searches, result.failures)
                     elif deeper:
                         result = deep_discover_publishers(query, **exclusions)
                         candidates = result.publishers
-                        st.session_state["publisher_search_summary"] = (result.searches, result.failures)
+                        st.session_state[summary_key] = (result.searches, result.failures)
                     else:
                         candidates = discover_publishers(query, **exclusions)
             except (ValueError, RuntimeError) as error:
                 st.warning(str(error))
             else:
-                st.session_state["publisher_candidates"] = candidates
+                st.session_state[candidates_key] = candidates
 
         known = {item.channel_id for item in followed}
-        candidates = st.session_state.get("publisher_candidates")
+        candidates = st.session_state.get(candidates_key)
         if candidates is not None:
             available = [item for item in candidates if item.channel_id not in known]
-            if summary := st.session_state.get("publisher_search_summary"):
+            if summary := st.session_state.get(summary_key):
                 searches, failures = summary
                 st.caption(f"{len(available)} new channels from {searches - failures} of {searches} searches.")
                 if failures:
@@ -750,40 +763,49 @@ def publisher_panel(path, followed):
                                   key=f"follow-{item.channel_id}", disabled=item.channel_id in known,
                                   on_click=change_follow, args=(item, topic))
 
-        if followed:
-            st.markdown("**Followed publishers**")
-            for item in followed:
-                with st.container(horizontal=True, vertical_alignment="center", key=f"publisher-row-followed-{item.channel_id}"):
-                    discovery_preview("Publisher", recording=item.sample_video, compact=True, fallback=item.name[:2].upper())
-                    st.text(item.name, width="stretch")
-                    st.caption("Sample views and likes unavailable")
-                    st.link_button("View channel", item.url, type="tertiary", icon=":material/open_in_new:")
-                    st.button("Unfollow", key=f"unfollow-{item.channel_id}",
-                              on_click=change_follow, args=(item,))
 
-            with st.form("publisher-article-feed", clear_on_submit=True):
-                target = st.selectbox("Publisher for articles", tuple(item.channel_id for item in followed),
-                                      format_func=lambda key: next(item.name for item in followed if item.channel_id == key))
-                rss = st.text_input("Publisher’s official article RSS or Atom URL", max_chars=1000,
-                                    help="Paste the final public HTTPS feed URL, not the website homepage.")
-                save = st.form_submit_button("Add article feed")
-                remove = st.form_submit_button("Remove article feed")
-            if save or remove:
-                item = next(item for item in followed if item.channel_id == target)
-                try:
-                    url = article_feed_url(rss) if save else ""
-                    if save and not url:
-                        raise ValueError("Paste the publisher's RSS or Atom URL.")
-                    if save and not followed_articles(replace(item, article_feed=url)):
-                        raise ValueError("The feed didn't return any article links on the publisher's site.")
-                    update_publishers(path, articles=(target, url))
-                except (OSError, ParseError, ValueError) as error:
-                    st.warning(str(error) if isinstance(error, ValueError) else "Couldn't add or read the article feed.")
-                else:
-                    st.session_state["discovery_notice"] = ("Article feed added to Discover and Today’s snapshot."
-                                                            if save else "Article feed removed.")
-                    st.session_state["find-content-show"] = "All"
-                    st.rerun()
+def followed_publishers_panel(followed):
+    with st.expander("Followed publishers", icon=":material/bookmark:"):
+        if not followed:
+            st.info("Follow a channel to see it here.")
+        for item in followed:
+            with st.container(horizontal=True, vertical_alignment="center", key=f"publisher-row-followed-{item.channel_id}"):
+                discovery_preview("Publisher", recording=item.sample_video, compact=True, fallback=item.name[:2].upper())
+                st.text(item.name, width="stretch")
+                st.link_button("View channel", item.url, type="tertiary", icon=":material/open_in_new:")
+                st.button("Unfollow", key=f"unfollow-{item.channel_id}",
+                          on_click=change_follow, args=(item,))
+
+
+
+def publisher_article_panel(path, followed):
+    with st.expander("Manage article feeds", key="publisher-article-feeds-open", on_change="rerun", icon=":material/rss_feed:"):
+        if not followed:
+            st.info("Follow a channel in Publishers to add its article feed.")
+            return
+        with st.form("publisher-article-feed", clear_on_submit=True):
+            target = st.selectbox("Publisher for articles", tuple(item.channel_id for item in followed),
+                                  format_func=lambda key: next(item.name for item in followed if item.channel_id == key))
+            rss = st.text_input("Publisher’s official article RSS or Atom URL", max_chars=1000,
+                                help="Paste the final public HTTPS feed URL, not the website homepage.")
+            save = st.form_submit_button("Add article feed")
+            remove = st.form_submit_button("Remove article feed")
+        if save or remove:
+            item = next(item for item in followed if item.channel_id == target)
+            try:
+                url = article_feed_url(rss) if save else ""
+                if save and not url:
+                    raise ValueError("Paste the publisher's RSS or Atom URL.")
+                if save and not followed_articles(replace(item, article_feed=url)):
+                    raise ValueError("The feed didn't return any article links on the publisher's site.")
+                update_publishers(path, articles=(target, url))
+            except (OSError, ParseError, ValueError) as error:
+                st.warning(str(error) if isinstance(error, ValueError) else "Couldn't add or read the article feed.")
+            else:
+                st.session_state["discovery_notice"] = ("Article feed added to Discover and Today’s snapshot."
+                                                        if save else "Article feed removed.")
+                st.session_state["find-content-show"] = "All"
+                st.rerun()
 
 
 @st.cache_data(ttl=1800, max_entries=64, show_spinner=False)
@@ -898,9 +920,20 @@ def clip_research_status():
     import time
     if not shorts_research_active():
         return
-    summary = clip_research_report(local_cache(), time.time())
+    import research_runs
+    from social_suggestions import cache_path
+
+    from clip_research import manual_allowance
+
+    now = time.time()
+    cache = local_cache()
+    summary = clip_research_report(cache, now)
     counts = ", ".join(f"{platform}: {count}" for platform, count in sorted(summary["platforms"].items()))
-    note = f"Clip research: {summary['total']}/{summary['target']} public posts in the last 12 hours."
+    path = cache_path()
+    _, remaining, _ = manual_allowance(path, cache, now)
+    count = research_runs.coverage_count(summary["total"], summary["target"], research_runs.state(path),
+                                         remaining=remaining)
+    note = f"Clip research: {count} public posts."
     with st.expander("Research coverage and observations"):
         st.caption(note + (f" {counts}." if counts else " The first scan is still pending."))
         st.caption("Views show reach, not approval. A blank metric means unavailable, not zero.")
@@ -973,26 +1006,34 @@ def find_content_panel():
         clip_research_status()
         return
     clip_research_status()
-    if browse == "Movie clips":
-        movie_clips_panel()
-        return
     followed = ()
     if is_local:
-        head.button("Refresh", icon=":material/refresh:", on_click=refresh_discovery,
-                    help="Fetch current posts and recordings instead of using the 30-minute cache.")
+        if message := st.session_state.pop("publisher_action_error", None):
+            st.warning(message)
         if notice := st.session_state.pop("discovery_notice", None):
             st.toast(notice)
         followed = current_followed()
+    if browse == "Movie clips":
+        if is_local and followed is not None:
+            publisher_panel(followed, "movie")
+        movie_clips_panel()
+        return
+    if is_local:
+        head.button("Refresh", icon=":material/refresh:", on_click=refresh_discovery,
+                    help="Fetch current posts and recordings instead of using the 30-minute cache.")
         if browse == "Publishers":
             if followed is not None:
-                publisher_panel(DATA.parent / "followed-publishers.json", followed)
+                publisher_panel(followed)
+                followed_publishers_panel(followed)
                 automatic_publishers(followed)
             return
-        with st.container(key="discover-tools"):
+        if browse == "Video archives":
             if followed is not None:
-                publisher_panel(DATA.parent / "followed-publishers.json", followed)
+                publisher_panel(followed, "video")
             with st.expander("Search videos", icon=":material/video_search:"):
                 video_search_panel()
+        elif followed is not None:
+            publisher_article_panel(DATA.parent / "followed-publishers.json", followed)
         followed = followed or ()
     if browse == "Video archives":
         archives_panel(followed)
@@ -1035,13 +1076,12 @@ def find_content_panel():
     st.caption(" · ".join(filters_summary))
     if unavailable:
         st.caption("Feeds currently unavailable: " + ", ".join(unavailable))
-    right_leaning = {"Fox News", "Sky News Australia", "ReasonTV"}
     matches = [
         story for story in stories
         if (topic == "All topics" or story.topic == topic)
         and (health_kind == "All types" or HEALTH_FEED_TYPES.get(story.source) == health_kind)
         and (publisher == "All publishers" or story.source == publisher
-             or (publisher == "Right-leaning / libertarian" and story.source in right_leaning))
+             or (publisher == "Right-leaning / libertarian" and story.source in RIGHT_LEANING_FEED_PUBLISHERS))
         and (view == "All" or bool(story.recording) == (view == "With video links"))
         and all(term in f"{story.title} {story.source}".casefold() for term in query)
     ]
@@ -1278,7 +1318,7 @@ def source_settings(defaults, *, preset_revision=None):
         framing = st.selectbox(
             "Framing", framings, index=framings.index(export.framing),
             key=f"framing-{draft}",
-            help="Auto speaker tracking frames the chosen aspect ratio around the visible speaker.",
+            help="Auto tracking follows the visible speaker. If the face model cannot download, EZProp keeps the full picture.",
         )
         st.markdown("#### Captions")
         captions = st.toggle("Burn captions into video", export.captions, key=f"captions-{draft}")
@@ -1461,7 +1501,7 @@ def jobs_panel():
             if ready and job["state"] == "complete" and st.button(
                     "Review this video", key=f"job-review-{job['id']}", on_click=open_source_clips, args=(job["project"],)):
                 st.rerun()
-            if job["state"] == "failed" and st.button("Retry job", key=f"retry-{job['id']}", type="primary",
+            if job["state"] == "failed" and not retry_needs_upload(job) and st.button("Retry job", key=f"retry-{job['id']}", type="primary",
                                                       icon=":material/replay:"):
                 try:
                     retry_job(account, job["id"])
@@ -1849,8 +1889,17 @@ def privacy_notice_panel():
         "**Use shared research** is on by default where available. It reads approved patterns without sending yours. "
         "**Contribute public research** is off by default. Contributions send only public clip facts, such as "
         "platform, approximate length and view range, when you click **Share clip info** or separately turn on "
-        "**Auto-share**. Turning off contribution stops future sharing; it does not recall earlier submissions. "
-        "Contributions do not include your searches, projects, clips, transcripts, reviews, or credentials."
+        "**Auto-share**. With the updated consent, matching public clips can include editing flags and a pseudonymous creator group. "
+        "Readers receive only the approved total and aggregate comparisons. Turning off contribution stops future sharing; it does not recall earlier submissions. "
+        "Contributions do not include your searches, projects, clips, transcripts, reviews, or credentials.\n\n"
+        "**Research username:** When you connect Cloudflare, you can choose an optional nickname to recognize "
+        "the connection on this PC. EZProp encrypts it in the local connection settings. If device history is enabled, "
+        "the gateway also keeps the nickname in a private registry to prevent duplicates. It is not included in shared "
+        "research or used to prove ownership. EZProp uses a private key encrypted for this Windows user to link new "
+        "contributions. The gateway stores a pseudonymous device identifier with those uploads and returns only "
+        "your linked summaries. Disconnecting clears the connection details, not the device key or prior "
+        "submissions. Reconnecting this Windows profile to the same server restores access. Older submissions "
+        "are not linked automatically. Losing the key also loses access to the linked history."
     )
     if local_mode():
         st.button("Open privacy controls in Settings", key="privacy-settings", on_click=set_page, args=("Settings",))
@@ -2033,6 +2082,40 @@ def updates_panel():
             display.get(status, st.info)(message)
 
 
+def speaker_device_panel():
+    from speaker_diarization import gpu_compatibility, gpu_requested, set_gpu_requested, speaker_model_folder, wsl_enabled
+
+    folder = speaker_model_folder(DATA.parent / "models")
+    if not wsl_enabled(folder):
+        return
+    st.markdown("**Speaker-aware captions**")
+    st.caption("CPU is the default. GPU mode is optional and requires a compatibility check.")
+    if st.button("Check GPU compatibility", key="speaker-gpu-check"):
+        with st.spinner("Checking the local NVIDIA speaker model…"):
+            verdict = gpu_compatibility(folder)
+        st.session_state["speaker-gpu-verdict"] = verdict
+        if not verdict[0]:
+            set_gpu_requested(folder, False)
+            st.session_state["speaker-use-gpu"] = False
+    verdict = st.session_state.get("speaker-gpu-verdict")
+    if verdict:
+        (st.success if verdict[0] else st.info)(verdict[1])
+    enabled = gpu_requested(folder)
+    def change_device():
+        request_gpu = st.session_state["speaker-use-gpu"]
+        if request_gpu and not (verdict and verdict[0]):
+            st.session_state["speaker-use-gpu"] = False
+            return
+        set_gpu_requested(folder, request_gpu)
+    if enabled and not verdict:
+        st.caption("GPU was enabled after a previous check. If it fails, EZProp retries on CPU.")
+    st.toggle(
+        "GPU mode for speaker detection", value=enabled, key="speaker-use-gpu",
+        disabled=not (enabled or (verdict and verdict[0])), on_change=change_device,
+        help="Requires a successful compatibility check. Only speaker detection changes; a GPU failure retries on CPU.",
+    )
+
+
 def settings_panel(projects, defaults):
     open_picker = st.session_state.get("settings_open_picker", False)
     page_head("Settings").caption("Changes save automatically", width="content")
@@ -2060,11 +2143,12 @@ def settings_panel(projects, defaults):
                 except (OSError, sqlite3.Error):
                     logging.warning("Existing public observations could not initialize the research archive.")
         with st.expander("General", icon=":material/settings:", expanded=not open_picker):
+            speaker_device_panel()
             st.toggle(
                 "Use shared research", value=defaults.get("read_shared_research", True) is not False,
                 key="read_shared_research",
                 on_change=lambda: update_defaults({"read_shared_research": st.session_state["read_shared_research"]}),
-                help="Reads trusted shared research to help pick clip lengths when local evidence is thin. "
+                help="Reads approved aggregate evidence for small discovery and clipping preferences. "
                      "This doesn't send any data or require contributions.",
             )
             st.toggle(
@@ -2568,6 +2652,13 @@ def review_card(project, metadata, clip, title, saved, decision, *, allow_export
                 f'{source}<p class="clip-meta"><span class="clip-time">{format_time(start, True)}–{format_time(end, True)}</span>'
                 f' · {end - start:.1f} s</p><p class="clip-reason">{escape(clip["reason"])}</p>'
             )
+            if video.is_file():
+                try:
+                    marker = read_json(video.with_suffix(".render.json"))
+                except (OSError, ValueError):
+                    marker = None
+                if isinstance(marker, dict) and marker.get("speaker_model_unavailable") is True:
+                    st.caption("Speaker tracking unavailable. This preview keeps the full picture.")
             if signals := clip.get("picker_signals"):
                 labels = {"public lengths": "public clip-length patterns", "review feedback": "your review history"}
                 notes = ", ".join(labels[signal] for signal in signals if signal in labels)
@@ -2737,7 +2828,8 @@ def queue_panel(project, picks):
             "Caption": draft.get("copy", row["copy"]) if draft_mode else row["copy"],
             "Status": f"{status} · {draft['id']}" if draft_mode and draft.get("id") else status,
         })
-    st.table(table)
+    from readable_table import table as show_readonly_table
+    show_readonly_table(table)
     if not draft_mode:
         return
     for row in rows:

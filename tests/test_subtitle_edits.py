@@ -64,6 +64,17 @@ class SubtitleEditTest(unittest.TestCase):
         self.assertFalse(pipeline.render_is_current(project, 1))
         self.assertIs(effective_words(project, CLIP, WORDS), WORDS)
 
+    def test_edits_look_up_each_line_once_and_keep_unedited_word_slots(self):
+        from subtitle_edits import _cue_key
+
+        project = self.create()
+        self.assertTrue(save(project, CLIP, WORDS, {0: "Correct name here"}, expected=None))
+        with patch("subtitle_edits._cue_key", wraps=_cue_key) as key:
+            corrected = effective_words(project, CLIP, WORDS)
+        self.assertEqual(key.call_count, 2)
+        self.assertEqual(tuple(corrected[1]), (*WORDS[1][:2], "name"))
+        self.assertIs(corrected[-1], WORDS[-1])
+
     def test_srt_and_ass_injection_characters_are_not_control_syntax(self):
         project = self.create()
         replacement = r'<b>Name</b> {\pos(10,10)} \N'

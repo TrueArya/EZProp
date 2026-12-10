@@ -1,4 +1,4 @@
-"""Local, bounded feedback for clip picking. No model training or network calls."""
+"""Bounded clip-picking feedback from local observations and opt-in shared research."""
 import json
 import math
 import re
@@ -172,6 +172,7 @@ class PickerProfile:
     lengths: tuple = ()
     openings: tuple = ()
     shared_reference: bool = False
+    shared_signals: tuple = ()
 
     def guidance(self, minimum, maximum):
         notes = []
@@ -187,6 +188,11 @@ class PickerProfile:
             label, signal = max(self.openings, key=lambda row: row[1])
             if signal >= .06 and label in {"question", "direct"}:
                 notes.append("Prior approvals favor " + ("a clear opening question." if label == "question" else "a direct, self-contained opening."))
+        shared=dict(self.shared_signals)
+        if shared.get("early_speech",0)>0:
+            notes.append("Shared comparisons favor getting to audible speech within the first second when it preserves context.")
+        if shared.get("short",0)>0 and minimum<=30<maximum:
+            notes.append("Shared comparisons give a mild preference to self-contained clips of 30 seconds or less.")
         return ("For equally accurate, self-contained choices only, consider the following weak preferences. "
                 + " ".join(notes) + " Never drop necessary context to fit these preferences. " if notes else "")
 
@@ -195,6 +201,10 @@ class PickerProfile:
         if self.public_seconds is not None:
             target = max(minimum, min(maximum, self.public_seconds))
             research = 0.15 * math.exp(-abs(target - seconds) / 10.0)
+        if minimum<=30<maximum:
+            signal=dict(self.shared_signals).get("short",0)
+            if (signal>0 and seconds<=30) or (signal<0 and seconds>30):
+                research+=min(.08,abs(signal)*.25)
         reviews = dict(self.lengths).get(bucket(seconds), 0) + dict(self.openings).get(opening(excerpt), 0)
         return research, reviews
 
@@ -213,8 +223,12 @@ def profile_for(projects, fps, *, exclude=None):
     now = time.time()
     profile = build_profile(local_cache(), review_samples(projects, fps, exclude=exclude), now)
     from research_library import read_shared_enabled, shared_rows, starter_hint
-    if profile.public_seconds is None and read_shared_enabled(projects):
-        target, count = starter_hint(shared_rows(now), now)
-        if target is not None:
-            return replace(profile, public_seconds=target, public_count=count, shared_reference=True)
+    if read_shared_enabled(projects):
+        from research_brain import active_rows, strong
+        signals=strong(active_rows(projects))
+        profile=replace(profile,shared_signals=tuple(sorted(signals.items())))
+        if profile.public_seconds is None:
+            target, count = starter_hint(shared_rows(now), now)
+            if target is not None:
+                return replace(profile, public_seconds=target, public_count=count, shared_reference=True)
     return profile

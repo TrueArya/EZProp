@@ -4,6 +4,7 @@ import logging
 import re
 import shutil
 import sqlite3
+from time import monotonic
 from pathlib import Path
 
 import streamlit as st
@@ -33,7 +34,8 @@ def _close_preview():
     engine = st.session_state.pop("create-work", None)
     if engine:
         engine.cleanup()
-    st.session_state.pop("create-preview", None)
+    for key in ("create-preview", "create-preview-pending", "create-preview-error"):
+        st.session_state.pop(key, None)
 
 
 def _set_rows(rows):
@@ -442,6 +444,182 @@ def _creator_buffer_panel(folder, name, credits_required, credits_ok, buffer, op
                 st.error(value)
 
 
+def _storyboard_toolbar(studio):
+    toolbar = studio.container(key="creator-toolbar", horizontal=True,
+                               horizontal_alignment="distribute", vertical_alignment="center", wrap=True)
+    with toolbar:
+        st.caption("Build scenes, preview the cut, then export.")
+        st.markdown("[Jump to preview](#video-export)")
+        with st.popover("New storyboard", icon=":material/add_box:"):
+            topic=st.text_input("Video idea",max_chars=90,placeholder="A short introduction to an idea",key="create-idea")
+            script=st.text_area("Script (one scene per line)",max_chars=1900,
+                                placeholder="Write one short paragraph per scene, or start with just an idea.",key="create-script")
+            choices=st.columns(2)
+            if choices[0].button("Set up storyboard",key="create-storyboard"):
+                try:
+                    storyboard=split_script(script,topic)
+                except ValueError as exc:
+                    st.error(str(exc))
+                else:
+                    _set_rows(storyboard)
+                    st.rerun()
+            choices[1].button("Try an example",key="create-example",on_click=_set_rows,args=(EXAMPLE,))
+            st.caption("Setting up a new storyboard replaces the draft. An idea creates three editable prompts, not AI-written facts. Paste a script to fill the scenes automatically.")
+
+
+def _timeline_controls(studio, split_error):
+    with studio.container(key="creator-timeline", border=True):
+        with st.container(key="create-timeline-actions", horizontal=True, wrap=True,
+                          horizontal_alignment="distribute", vertical_alignment="center"):
+            st.subheader("Timeline", anchor=False)
+            from pipeline import DATA
+            from picker_learning import learning_enabled
+            if learning_enabled(DATA):
+                from research_brain import active_rows, creation_tip
+                if tip := creation_tip(active_rows(DATA)):
+                    st.caption(tip)
+            with st.container(horizontal=True, width="content", gap="small"):
+                if st.button("Undo", key="create-order-undo",
+                             disabled=not st.session_state.get("create-undo-order")):
+                    undo_order()
+                    st.rerun()
+                if st.button("Redo", key="create-order-redo",
+                             disabled=not st.session_state.get("create-redo-order")):
+                    undo_order(True)
+                    st.rerun()
+        snap = st.checkbox("Snap to scene edges", value=True, key="create-snap",
+                           help="Snaps the playhead and imported tracks to nearby scene boundaries when dragged.")
+        timeline_box = st.container(key="create-timeline-host")
+        st.caption("Drag scenes to reorder. Move the playhead inside a scene and choose Split. "
+                   "Generated narration and captions stay with the scene; render again after editing.")
+        if split_error:
+            st.warning(split_error)
+    return snap, timeline_box
+
+
+def _scene_picker(rows):
+    state = st.session_state
+    selected = state.get("create-selected")
+    if selected not in rows:
+        selected = rows[0]
+    state["create-selected"] = selected
+    picker_key = "create-scene-picker"
+    state[picker_key] = selected
+    labels = {
+        row: f"{index}. " + (state.get(f"create-title-{row}", "").strip() or "Untitled scene")
+        for index, row in enumerate(rows, 1)
+    }
+
+    def select_scene():
+        state["create-selected"] = state[picker_key]
+
+    st.selectbox("Jump to scene", rows, format_func=labels.__getitem__, key=picker_key,
+                 on_change=select_scene, help="Open a scene to edit its visual, narration, and timing.")
+    return selected
+
+
+def _scene_editor(rows):
+    specs=[]
+    selected = _scene_picker(rows)
+    show_all = st.checkbox("Show all scenes", key="create-show-all-scenes",
+                           help="Show each scene card instead of focusing on the selected scene.")
+    if not show_all:
+        # Keep inactive widgets mounted so their uploads and edits survive scene switches.
+        hidden = ", ".join(f".st-key-creator-scene-{key}" for key in rows if key != selected)
+        if hidden:
+            st.html(f"<style>{hidden} {{ display: none; }}</style>")
+    for n,key in enumerate(rows,1):
+        scene_title = st.session_state.get(f"create-title-{key}", "").strip() or "Untitled scene"
+        heading = f"{n:02d}  {scene_title[:36]}"
+        with st.container(key=f"creator-scene-{key}"), st.expander(heading, expanded=selected == key):
+            name=st.text_input("Scene title",max_chars=72,key=f"create-title-{key}")
+            narration=st.text_area("Narration",max_chars=340,key=f"create-words-{key}")
+            media=st.file_uploader("Scene visual",type=["png","jpg","jpeg","mp4","webm","ogv"],key=f"create-media-{key}", max_upload_size=20,
+                                  help="Up to 20 MB. Short clips hold the last frame if narration is longer.")
+            stock=st.session_state.get("create-stock-assets",{}).get(key)
+            if stock:
+                st.text("Imported visual: "+stock.credit.splitlines()[0])
+                if media:
+                    st.caption("Your uploaded file takes priority over the imported visual.")
+                if st.button("Remove imported visual",key=f"create-remove-stock-{key}"):
+                    st.session_state["create-stock-assets"].pop(key,None)
+                    st.rerun()
+            inherited = st.session_state.get("create-split-visuals", {}).get(key)
+            if inherited and not (media or stock):
+                st.caption(f"Split visual: {inherited.name}")
+                if st.button("Clear split visual", key=f"create-clear-split-{key}"):
+                    st.session_state["create-split-visuals"].pop(key, None)
+                    st.rerun()
+            media=media or stock or inherited
+            if media and _size(media)>MAX_MEDIA:
+                st.error("Choose a scene visual under 20 MB.")
+            trim_in=trim_out=0.0
+            if media and Path(media.name).suffix.lower() in (".mp4",".webm",".ogv"):
+                times=st.columns(2)
+                trim_in=times[0].number_input("Trim start (seconds)",0.0,600.0,step=.1,key=f"create-in-{key}")
+                trim_out=times[1].number_input("Trim end (seconds)",0.0,600.0,step=.1,key=f"create-out-{key}",
+                                                  help="Time from the start of the source. Leave at 0 to use the rest of the clip.")
+            hold=st.number_input("Minimum scene duration (seconds)",0.0,30.0,step=.5,key=f"create-hold-{key}",
+                                 help="0 = match narration. For a silent scene, leave narration blank and set at least 0.5 seconds.")
+            with st.popover("Framing & transitions"):
+                tools=st.columns(2)
+                fit=tools[0].selectbox("Framing",FIT,key=f"create-fit-{key}",disabled=media is None)
+                transition=tools[1].selectbox("Transition into this scene",TRANSITIONS,
+                                              format_func=lambda name: "None" if name=="Cut" else name,
+                                              key=f"create-transition-{key}",disabled=n==1,
+                                              help="None uses an instant cut unless the previous scene has an exit effect.")
+                exit_transition=st.selectbox("Transition out of this scene",EXIT_TRANSITIONS,key=f"create-exit-{key}",
+                                             help="Overrides the next scene's entrance. A final scene transitions to black.")
+                _transition_samples()
+            buttons=st.columns(3)
+            if buttons[0].button("Move up", key=f"create-up-{key}", type="tertiary", disabled=n == 1):
+                _move(key, -1)
+                st.rerun()
+            if buttons[1].button("Move down", key=f"create-down-{key}", type="tertiary", disabled=n == len(rows)):
+                _move(key, 1)
+                st.rerun()
+            if buttons[2].button("Remove scene", key=f"create-remove-{key}", type="tertiary", disabled=len(rows) == 1):
+                _remove(key)
+                st.rerun()
+            specs.append((name,narration,media,fit if media else FIT[0],trim_in,trim_out,
+                          transition if n>1 else "Cut",hold,exit_transition))
+    return specs
+
+
+def _preview_fingerprint(specs, *, aspect, resolution, cap, end_credits, narrator, delivery,
+                         music, volume, style, transition_ms, has_transitions, music_fade,
+                         music_start, music_end, local_voice, voice_start, local_srt,
+                         captions_start, auto_voice, audio_fingerprint):
+    """Identify a render by its inputs, not by which editor controls are open."""
+    return (aspect,resolution,cap,end_credits,narrator,delivery,tuple((name,narration,_stamp(media),*settings)
+                                  for name,narration,media,*settings in specs),
+                 _stamp(music),volume if music else 0, style,transition_ms if has_transitions else 500,
+                 music_fade if music else False,music_start,music_end,
+                 _stamp(local_voice),voice_start,_stamp(local_srt),captions_start,auto_voice,audio_fingerprint)
+
+
+PREVIEW_IDLE_SECONDS = 1.25
+
+
+@st.fragment(run_every=0.5)
+def _wait_for_preview():
+    pending = st.session_state.get("create-preview-pending")
+    if pending and monotonic() >= pending[1]:
+        st.rerun()
+
+
+def _preview_schedule(fingerprint, eligible):
+    """Wait for committed inputs to settle; never retry a failed render automatically."""
+    if not eligible:
+        st.session_state.pop("create-preview-pending", None)
+        return False
+    pending = st.session_state.get("create-preview-pending")
+    if not pending or pending[0] != fingerprint:
+        st.session_state["create-preview-pending"] = (fingerprint, monotonic() + PREVIEW_IDLE_SECONDS)
+        return False
+    return monotonic() >= pending[1]
+
+
 def creator_panel(*, buffer=None, open_buffer_settings=None):
     move=st.session_state.pop("create-import-move",None)
     if move:
@@ -462,46 +640,8 @@ def creator_panel(*, buffer=None, open_buffer_settings=None):
         _set_rows([("Opening",""),("Takeaway","")])
     rows = st.session_state["create-scenes"]
     studio = st.container(key="creator-studio")
-    toolbar = studio.container(key="creator-toolbar", horizontal=True,
-                               horizontal_alignment="distribute", vertical_alignment="center", wrap=True)
-    with toolbar:
-        st.caption("Build scenes, preview the cut, then export.")
-        st.markdown("[Jump to preview](#video-export)")
-        with st.popover("New storyboard", icon=":material/add_box:"):
-            topic=st.text_input("Video idea",max_chars=90,placeholder="A short introduction to an idea",key="create-idea")
-            script=st.text_area("Script (one scene per line)",max_chars=1900,
-                                placeholder="Write one short paragraph per scene, or start with just an idea.",key="create-script")
-            choices=st.columns(2)
-            if choices[0].button("Set up storyboard",key="create-storyboard"):
-                try:
-                    rows=split_script(script,topic)
-                except ValueError as exc:
-                    st.error(str(exc))
-                else:
-                    _set_rows(rows)
-                    st.rerun()
-            choices[1].button("Try an example",key="create-example",on_click=_set_rows,args=(EXAMPLE,))
-            st.caption("Setting up a new storyboard replaces the draft. An idea creates three editable prompts, not AI-written facts. Paste a script to fill the scenes automatically.")
-    with studio.container(key="creator-timeline", border=True):
-        with st.container(key="create-timeline-actions", horizontal=True, wrap=True,
-                          horizontal_alignment="distribute", vertical_alignment="center"):
-            st.subheader("Timeline", anchor=False)
-            with st.container(horizontal=True, width="content", gap="small"):
-                if st.button("Undo", key="create-order-undo",
-                             disabled=not st.session_state.get("create-undo-order")):
-                    undo_order()
-                    st.rerun()
-                if st.button("Redo", key="create-order-redo",
-                             disabled=not st.session_state.get("create-redo-order")):
-                    undo_order(True)
-                    st.rerun()
-        snap = st.checkbox("Snap to scene edges", value=True, key="create-snap",
-                           help="Snaps the playhead and imported tracks to nearby scene boundaries when dragged.")
-        timeline_box = st.container(key="create-timeline-host")
-        st.caption("Drag scenes to reorder. Move the playhead inside a scene and choose Split. "
-                   "Generated narration and captions stay with the scene; render again after editing.")
-        if split_error:
-            st.warning(split_error)
+    _storyboard_toolbar(studio)
+    snap, timeline_box = _timeline_controls(studio, split_error)
     with studio.container(key="creator-workspace"):
         editor, monitor = st.columns([1.18, 1], gap="medium")
     with editor:
@@ -530,63 +670,7 @@ def creator_panel(*, buffer=None, open_buffer_settings=None):
             st.success(notice)
         health_visual_panel(rows)
         stock_panel(rows)
-        specs=[]
-        selected=st.session_state.get("create-selected")
-        for n,key in enumerate(rows,1):
-            scene_title = st.session_state.get(f"create-title-{key}", "").strip() or "Untitled scene"
-            heading = f"{n:02d}  {scene_title[:36]}"
-            with st.expander(heading,expanded=selected==key if selected else n==1):
-                name=st.text_input("Scene title",max_chars=72,key=f"create-title-{key}")
-                narration=st.text_area("Narration",max_chars=340,key=f"create-words-{key}")
-                media=st.file_uploader("Scene visual",type=["png","jpg","jpeg","mp4","webm","ogv"],key=f"create-media-{key}", max_upload_size=20,
-                                      help="Up to 20 MB. Short clips hold the last frame if narration is longer.")
-                stock=st.session_state.get("create-stock-assets",{}).get(key)
-                if stock:
-                    st.text("Imported visual: "+stock.credit.splitlines()[0])
-                    if media:
-                        st.caption("Your uploaded file takes priority over the imported visual.")
-                    if st.button("Remove imported visual",key=f"create-remove-stock-{key}"):
-                        st.session_state["create-stock-assets"].pop(key,None)
-                        st.rerun()
-                inherited = st.session_state.get("create-split-visuals", {}).get(key)
-                if inherited and not (media or stock):
-                    st.caption(f"Split visual: {inherited.name}")
-                    if st.button("Clear split visual", key=f"create-clear-split-{key}"):
-                        st.session_state["create-split-visuals"].pop(key, None)
-                        st.rerun()
-                media=media or stock or inherited
-                if media and _size(media)>MAX_MEDIA:
-                    st.error("Choose a scene visual under 20 MB.")
-                with st.popover("Timing, framing & transition"):
-                    tools=st.columns(2)
-                    fit=tools[0].selectbox("Framing",FIT,key=f"create-fit-{key}",disabled=media is None)
-                    transition=tools[1].selectbox("Transition into this scene",TRANSITIONS,
-                                                  format_func=lambda name: "None" if name=="Cut" else name,
-                                                  key=f"create-transition-{key}",disabled=n==1,
-                                                  help="None uses an instant cut unless the previous scene has an exit effect.")
-                    exit_transition=st.selectbox("Transition out of this scene",EXIT_TRANSITIONS,key=f"create-exit-{key}",
-                                                 help="Overrides the next scene's entrance. A final scene transitions to black.")
-                    _transition_samples()
-                    trim_in=trim_out=0.0
-                    if media and Path(media.name).suffix.lower() in (".mp4",".webm",".ogv"):
-                        times=st.columns(2)
-                        trim_in=times[0].number_input("Clip in (seconds)",0.0,600.0,step=.1,key=f"create-in-{key}")
-                        trim_out=times[1].number_input("Clip out (seconds)",0.0,600.0,step=.1,key=f"create-out-{key}",
-                                                          help="0 means use the rest. The picture holds if narration runs longer.")
-                    hold=st.number_input("Minimum scene duration (seconds)",0.0,30.0,step=.5,key=f"create-hold-{key}",
-                                         help="0 = match narration. For a silent scene, leave narration blank and set at least 0.5 seconds.")
-                buttons=st.columns(3)
-                if buttons[0].button("Move up", key=f"create-up-{key}", type="tertiary", disabled=n == 1):
-                    _move(key, -1)
-                    st.rerun()
-                if buttons[1].button("Move down", key=f"create-down-{key}", type="tertiary", disabled=n == len(rows)):
-                    _move(key, 1)
-                    st.rerun()
-                if buttons[2].button("Remove scene", key=f"create-remove-{key}", type="tertiary", disabled=len(rows) == 1):
-                    _remove(key)
-                    st.rerun()
-                specs.append((name,narration,media,fit if media else FIT[0],trim_in,trim_out,
-                              transition if n>1 else "Cut",hold,exit_transition))
+        specs = _scene_editor(rows)
 
     with audio_tab:
         music,volume,music_fade,music_start,music_end=_audio_panel()
@@ -640,53 +724,64 @@ def creator_panel(*, buffer=None, open_buffer_settings=None):
                 end_credits=st.checkbox("Add media credits at the end",key="create-end-credits",
                                         help="Optional. Adds one 8-second card per source. Full clickable links stay in the copyable credits.")
                 st.caption("Review each source’s reuse terms. A copyright license does not clear trademarks, privacy, likeness, or endorsement.")
-    fingerprint=(aspect,resolution,cap,end_credits,narrator,delivery,tuple((name,narration,_stamp(media),*settings)
-                                  for name,narration,media,*settings in specs),
-                 _stamp(music),volume if music else 0, style,transition_ms if has_transitions else 500,
-                 music_fade if music else False,music_start,music_end,
-                 _stamp(local_voice),voice_start,_stamp(local_srt),captions_start,auto_voice,audio_fingerprint)
+    fingerprint = _preview_fingerprint(
+        specs, aspect=aspect, resolution=resolution, cap=cap, end_credits=end_credits,
+        narrator=narrator, delivery=delivery, music=music, volume=volume, style=style,
+        transition_ms=transition_ms, has_transitions=has_transitions, music_fade=music_fade,
+        music_start=music_start, music_end=music_end, local_voice=local_voice, voice_start=voice_start,
+        local_srt=local_srt, captions_start=captions_start, auto_voice=auto_voice,
+        audio_fingerprint=audio_fingerprint,
+    )
     previous=st.session_state.get("create-preview")
     preview_current=previous and previous[0]==fingerprint
     too_big = (any(m and _size(m)>MAX_MEDIA for _,_,m,*_ in specs)
                or any(_size(track.media)>MAX_MUSIC for _, track in sound_lanes))
     render_column=preview_panel.container(horizontal=True, vertical_alignment="center")
-    clicked=render_column.button("Render preview",key="create-render",type="primary",
-                                 disabled=bool(preview_current) or too_big or import_error)
-    preview_box=preview_panel.container()
-    if clicked:
-        if any(not script.strip() and options[-2]<.5 for _,script,*options in specs):
-            preview_box.error("Add narration or set a duration of at least 0.5 seconds for each silent scene.")
+    auto_preview = render_column.toggle("Auto-preview", value=True, key="create-auto-preview",
+                                        help="Updates after you pause. Turn off for heavier edits.")
+    incomplete = any(not script.strip() and options[-2] < .5 for _, script, *options in specs)
+    can_render = not (preview_current or too_big or import_error or incomplete)
+    failure = st.session_state.get("create-preview-error")
+    if failure and failure[0] != fingerprint:
+        st.session_state.pop("create-preview-error", None)
+        failure = None
+    clicked = render_column.button("Render preview", key="create-render", type="primary", disabled=not can_render)
+    auto_ready = _preview_schedule(fingerprint, auto_preview and can_render and not failure)
+    preview_box = preview_panel.container()
+    if (clicked or auto_ready) and can_render:
+        st.session_state.pop("create-preview-pending", None)
+        st.session_state.pop("create-preview-error", None)
+        work=st.session_state.get("create-work")
+        try:
+            if work is None:
+                work=new_creator_workspace()
+                st.session_state["create-work"]=work
+            scenes=[Scene(name,script,_media(media),*options) for name,script,media,*options in specs]
+            with preview_box, st.spinner("Generating narration and rendering your video..."):
+                folder,duration=build(scenes,Path(work.name),aspect,cap,_media(music),volume/100,
+                                      resolution=resolution,style=style,transition_ms=transition_ms,music_fade=bool(music and music_fade),
+                                      music_start=music_start,music_end=music_end,end_credits=end_credits,
+                                      imported_voice=_media(local_voice),voice_start=voice_start,
+                                      imported_captions=captions_blob,captions_start=captions_start,
+                                      narrator=narrator,delivery=delivery,auto_voice_captions=auto_voice,
+                                      audio_tracks=[track for _, track, _ in extra_audio])
+        except ValueError as exc:
+            st.session_state["create-preview-error"] = (fingerprint, str(exc))
+        except (RuntimeError,OSError):
+            logging.exception("Create video could not render")
+            st.session_state["create-preview-error"] = (fingerprint,
+                "Could not render this video. Check the media files and EZProp setup.")
         else:
-            work=st.session_state.get("create-work")
-            try:
-                if work is None:
-                    work=new_creator_workspace()
-                    st.session_state["create-work"]=work
-                scenes=[Scene(name,script,_media(media),*options) for name,script,media,*options in specs]
-                with preview_box, st.spinner("Generating narration and rendering your video..."):
-                    folder,duration=build(scenes,Path(work.name),aspect,cap,_media(music),volume/100,
-                                          resolution=resolution,style=style,transition_ms=transition_ms,music_fade=bool(music and music_fade),
-                                          music_start=music_start,music_end=music_end,end_credits=end_credits,
-                                          imported_voice=_media(local_voice),voice_start=voice_start,
-                                          imported_captions=captions_blob,captions_start=captions_start,
-                                          narrator=narrator,delivery=delivery,auto_voice_captions=auto_voice,
-                                          audio_tracks=[track for _, track, _ in extra_audio])
-            except ValueError as exc:
-                preview_box.error(str(exc))
-            except (RuntimeError,OSError):
-                logging.exception("Create video could not render")
-                preview_box.error("Could not render this video. Check the media files and EZProp setup.")
-            else:
-                if previous:
-                    shutil.rmtree(previous[1],ignore_errors=True)
-                previous=(fingerprint,folder,duration)
-                st.session_state["create-preview"]=previous
-                st.session_state["create-timings"]=preview_timings(folder,rows,specs)
-                measured=folder/"imported-voice.json"
-                if local_voice and measured.is_file():
-                    voice_length=json.loads(measured.read_text(encoding="utf-8"))
-                    st.session_state["create-voice-duration"]=(_stamp(local_voice),voice_length)
-                preview_current=True
+            if previous:
+                shutil.rmtree(previous[1],ignore_errors=True)
+            previous=(fingerprint,folder,duration)
+            st.session_state["create-preview"]=previous
+            st.session_state["create-timings"]=preview_timings(folder,rows,specs)
+            measured=folder/"imported-voice.json"
+            if local_voice and measured.is_file():
+                voice_length=json.loads(measured.read_text(encoding="utf-8"))
+                st.session_state["create-voice-duration"]=(_stamp(local_voice),voice_length)
+            preview_current=True
     with timeline_box:
         st.session_state["create-split-specs"] = dict(zip(rows, specs))
         durations = {}
@@ -716,7 +811,14 @@ def creator_panel(*, buffer=None, open_buffer_settings=None):
         show_timeline(rows, tracks, generation=st.session_state["create-generation"],
                       preview=bool(preview_current), snap=snap, can_split=len(rows)<MAX_SCENES)
     with preview_box:
-        if previous and not preview_current:
+        failure = st.session_state.get("create-preview-error")
+        pending = st.session_state.get("create-preview-pending")
+        if failure:
+            st.error(failure[1])
+        elif pending:
+            st.caption("Preview will update automatically.")
+            _wait_for_preview()
+        elif previous and not preview_current:
             st.info("The video or export settings changed. Render a new preview before downloading.")
         if preview_current:
             _,folder,duration=previous
@@ -759,8 +861,10 @@ def creator_panel(*, buffer=None, open_buffer_settings=None):
             st.html(
                 '<div class="creator-preview-empty">'
                 '<span class="creator-preview-icon" aria-hidden="true">&#9654;</span>'
-                + ("<strong>Preview needs an update</strong><span>Render a new preview to check your edits.</span>"
-                   if previous else "<strong>No preview yet</strong>"
-                                    "<span>Add narration or give each silent scene a duration, then render a preview.</span>")
+                + ("<strong>Preview needs an update</strong>" if previous else "<strong>No preview yet</strong>")
+                + ("<span>Add narration or give each silent scene a duration.</span>" if incomplete else
+                   "<span>Use Render preview to retry.</span>" if failure else
+                   "<span>Waiting for your changes to settle.</span>" if pending else
+                   "<span>Use Render preview to check your edits.</span>")
                 + "</div>"
             )

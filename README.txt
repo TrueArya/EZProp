@@ -35,6 +35,8 @@ stop EZProp. Optional 14-day Trash cleanup is off by default.
 WHERE TO READ MORE
 
 README.md       Features, basic use, and optional Buffer drafts
+docs/patch-notes.txt   What's changed in this source update
+In Create Video, Auto-preview updates after edits; turn it off to render manually.
 docs/setup.md   Setup, troubleshooting, and manual download links
 docs/notices.md Third-party licenses and media reuse guidance
 
@@ -48,7 +50,7 @@ Private research (optional)
 Go to Settings > Connect Cloudflare (also in Discover > Research Library).
 Enter the Worker URL and reader key from your operator. A contributor key is
 optional; sending stays off unless you opt in. Your findings stay on this
-device. Connected devices see only Total approved clips. No media, transcripts,
+device. Connected devices see the approved total and approved aggregate comparison counts. No media, transcripts,
 or research results belong in GitHub.
 
 
@@ -59,3 +61,9 @@ updater download. Keep your existing settings and data.
 
 
 On a device already set up by the research operator, **Connect Cloudflare** checks the connection in one click without asking for a key. Choose **Manual setup** on a new device. Neither action enables uploads.
+
+
+Discover and timeline update (December 9, 2026)
+Discover adds the Library of Congress Folklife feed and eight browse-only video archives. Open the original video on its source site; a catalog listing does not grant download or reuse rights. In Create video, use Previous/Next Scene or the bracket keys ([ and ]) to jump between scenes.
+
+NVIDIA speaker colors: If the verified WSL runtime is configured, CPU is the default. In Settings > General, run Check GPU compatibility before turning on GPU mode. Audio stays on your PC.

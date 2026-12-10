@@ -24,6 +24,25 @@ class CreatorLogicTest(TestCase):
             with self.assertRaisesRegex(ValueError,"supported MP4"):
                 build([Scene("Invalid","A sentence.",Media("remote.mp4",b"https://invalid.example/"))],Path(folder))
 
+    def test_rebuilds_scene_when_cached_result_is_bad(self):
+        if not shutil.which(os.getenv("FFMPEG", "ffmpeg")):
+            self.skipTest("Local FFmpeg is required")
+        import json
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            scenes = [Scene("Cache check", "", hold=1)]
+            first, duration = build(scenes, root, caption_mode="Off")
+            marker, = (root / "scenes").glob("*/result.json")
+            expected = json.loads(marker.read_text(encoding="utf-8"))
+            for bad in (b"{", b"{}", b"\xff", b'{"frames":24,"cues":[[0,1]]}'):
+                with self.subTest(bad=bad):
+                    marker.write_bytes(bad)
+                    output, seconds = build(scenes, root, caption_mode="Off")
+                    self.assertEqual(seconds, duration)
+                    self.assertEqual(json.loads(marker.read_text(encoding="utf-8")), expected)
+                    ff(["-xerror", "-i", output / "video.mp4", "-f", "null", "-"], root)
+                    self.assertEqual((output / "video.mp4").read_bytes(), (first / "video.mp4").read_bytes())
+
     @skipUnless(os.name=="nt","Installed Windows voice is required")
     def test_real_narration_mixed_inputs_and_reuse(self):
         if not all(shutil.which(os.getenv(t.upper(),t)) for t in ("ffmpeg","ffprobe")):

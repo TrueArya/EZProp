@@ -2,9 +2,7 @@
 
 # EZProp
 
-Turn long recordings into captioned clips you can review before exporting. EZProp runs on your Windows PC; the browser is just the interface.
-
-**Built for Politicians, Activists, Marketers, Gamers and more!**
+Turn interviews, podcasts, and long recordings into captioned shorts on your Windows PC. Find footage in Discover, review suggested cuts, or build a short video from scratch. Local clipping needs no account or subscription.
 
 **[Quick start](#quick-start) · [Features](#features) · [Setup guide](docs/setup.md) · [Third-party notices](docs/notices.md)**
 
@@ -42,6 +40,8 @@ cd EZProp
 **Core-only Windows setup:** Setup installs only the essentials, and Basic ranking does not use Ollama or Qwen. Setup does not ship or install NVIDIA speaker-color tools, Kokoro voice packs, or Deno/Node. On a clean PC, use standard captions, Windows narration, and authorized MP4 uploads or supported direct media links. YouTube link imports require a compatible runtime already installed outside EZProp setup. Existing tools and user data are left alone. [See setup and known limits](docs/setup.md).
 
 ## Recently added features
+
+- Repeated clicks on the same link with the same settings reuse the active import instead of queuing duplicates. See [Patch Notes](docs/patch-notes.md) for the full update.
 
 - Optional Buffer sign-in can use a public HTTPS callback. See the [Buffer setup guide](docs/buffer-connect.md). Personal keys remain a separate option.
 - Create video's stock image search includes The Met's CC0 Open Access collection as well as Wikimedia Commons. Imported media retains its source credit.
@@ -82,8 +82,7 @@ It does not require a new port or a local certificate.
 **For an app other people connect to:** use a public
 [Buffer App Client](https://developers.buffer.com/guides/building-apps.html) with the same
 three permissions. Register the exact HTTPS callback for the EZProp origin (see
-`.env.example`). For local testing, bind HTTPS only to localhost. Standard local HTTP
-does not handle OAuth. Tokens stay in memory and expire; reconnect when needed.
+`.env.example`). The standard local HTTP address is not itself an OAuth callback. For a local install, use the registered HTTPS return page described in the Buffer setup guide. Tokens stay in memory and expire; reconnect when needed.
 
 ## Trash retention
 
@@ -208,8 +207,9 @@ videos are muted. The **Audio** tab lets you find reusable music and sounds on W
 **Narration voice** lets you pick an English narrator and hear a short sample.
 Windows narration is included through your PC's built-in voice. A clean setup does not install a neural voice pack, and narration scripts stay on your PC.
 
-**Render preview** uses the selected voice and FFmpeg, with narration captions burned in
-or as a separate SRT. Download the previewed MP4; drafts are session-only and never published.
+**Auto-preview** updates after you finish an edit and pause. Each silent scene needs a duration.
+Turn it off to use **Render preview** manually. Download the current MP4 with burned-in
+captions or a separate SRT. Buffer drafts are not scheduled or posted automatically.
 
 **Find free-to-use images or videos** searches Wikimedia Commons and shows each accepted file's
 reuse terms. It offers public-domain, CC0, and unported CC BY results where the metadata is clear.
@@ -232,15 +232,15 @@ scene (add a scene or extend its duration if needed). Choose Burned in or Separa
 captions. Turn on **Auto-generate captions from imported voice** to transcribe the audio locally using the installed speech model. These captions follow the imported voice. You can also bring your own SRT. Set the placement of each background track in **Audio**.
 
 **Scene editing:** Set a minimum scene duration to hold the picture longer than narration or
-make a silent scene (blank narration, at least 0.5 seconds). Trim video sources using Clip in and Clip out. Choose Fit inside to keep the
-whole picture or Fill frame for a centered crop. In **Timing, framing & transition**, pick a scene
+make a silent scene (blank narration, at least 0.5 seconds). Trim video sources using **Trim start** and **Trim end** on the scene card. Choose Fit inside to keep the
+whole picture or Fill frame for a centered crop. In **Framing & transitions**, pick a scene
 entrance or exit: cut, crossfade, dip to black, slides, wipes, or circle close. Hover or focus a label
 to preview it. An explicit exit overrides the next entrance; the last exit uses black. Set project
 transition duration in **Export settings**. Effects do not shift audio or captions. Short clips hold their last frame.
 
 For **Burned in** captions, open **Caption style** to set font, size, color, outline, and position.
 Separate SRT keeps timing and text but does not carry those styles. Optional music can fade in and
-out. Any change invalidates the old preview; render again before downloading.
+out. Edits that affect the video hide download until the current preview is ready.
 
 Discover keeps source links for Fox News, Fox Business, ReasonTV, Al Jazeera English,
 Ligonier Ministries, American Battlefield Trust, Historic Royal Palaces, CBN News,
@@ -254,7 +254,7 @@ video import button. This is a discovery UI rule, not a determination of a licen
 Go to **Settings > Connect Cloudflare**. The same button is in **Discover > Research Library**.
 Enter the Worker URL and reader key from your operator. A contributor key is
 optional; sending stays off unless you opt in. Your findings stay on this
-device. Connected devices see only **Total approved clips**. No media, transcripts,
+device. Connected devices see **Total approved clips** and approved aggregate comparison counts. No media, transcripts,
 or research results belong in GitHub.
 
 
@@ -270,3 +270,14 @@ On a device already set up by the research operator, **Connect Cloudflare** chec
 
 
 [Quick Start (plain text)](Quick%20Start.txt) | [Patch notes](docs/patch-notes.md) | [Patch notes (plain text)](docs/patch-notes.txt)
+
+On a Windows PC enrolled for curator access, open **Discover > Research Library > Curator Review** to summarize and review the private inbox without opening JSON. Publishing the approved total and aggregate patterns requires the updated gateway. See [Curator Review](docs/research-library.md#curator-review-on-the-enrolled-windows-pc).
+
+
+## Discover and timeline update (December 9, 2026)
+
+Discover adds the Library of Congress Folklife feed and eight browse-only video archives. Open the original video on its source site; a catalog listing does not grant download or reuse rights. In Create video, use Previous/Next Scene or the bracket keys ([ and ]) to jump between scenes.
+
+### NVIDIA speaker colors (Windows with the verified WSL runtime)
+
+When configured, speaker detection uses the local CPU by default. In **Settings → General**, select **Check GPU compatibility** before enabling optional GPU mode. An unsupported or failed GPU run keeps or retries CPU mode. Audio stays on your PC. See [speaker setup](docs/setup.md#nvidia-speaker-colors).

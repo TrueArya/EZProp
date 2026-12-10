@@ -11,7 +11,7 @@ from statistics import median
 
 from filelock import FileLock, Timeout
 
-from pipeline import ClipSettings, ExportSettings, import_source, process, project_settings, read_json, write_json
+from pipeline import ClipSettings, ExportSettings, InvalidVideoUpload, import_source, process, project_settings, read_json, write_json
 from publishing import save_destinations
 from workspace import LOCAL_OWNER, PROJECT_ID, database, project_root, storage
 from youtube import import_video_link
@@ -67,6 +67,17 @@ def enqueue(owner, kind, label, payload, *, project=None, upload=None):
                 shutil.copyfileobj(upload, target, length=1024 * 1024)
         with database() as db:
             db.execute("BEGIN IMMEDIATE")
+            if kind == "link" and upload is None and isinstance(payload.get("url"), str):
+                # Keep the lookup and insert in the same transaction across browser tabs.
+                for row in db.execute(
+                    "SELECT id, payload FROM jobs WHERE owner = ? AND kind = 'link' "
+                    "AND state IN ('queued', 'running') ORDER BY created, id",
+                    (owner,),
+                ):
+                    active = json.loads(row["payload"])
+                    if (active.get("url", "").strip() == payload["url"].strip()
+                            and active.get("defaults", {}) == payload.get("defaults", {})):
+                        return row["id"]
             if existing := check_queue_admission(db, owner, project):
                 staged.unlink(missing_ok=True)
                 return existing
@@ -207,14 +218,20 @@ def restore_source(owner, name):
             logging.warning("Could not clear the old retention clock.")
 
 
+def retry_needs_upload(job):
+    return job["kind"] == "upload" and not job["project"] and not upload_path(job["id"]).is_file()
+
+
 @protect_work
 def retry_job(owner, job_id):
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
-        job = db.execute("SELECT project FROM jobs WHERE id = ? AND owner = ? AND state = 'failed'",
+        job = db.execute("SELECT id, kind, project FROM jobs WHERE id = ? AND owner = ? AND state = 'failed'",
                          (job_id, owner)).fetchone()
         if not job:
             return
+        if retry_needs_upload(job):
+            raise ValueError("This upload is no longer available. Upload the video again to retry.")
         if check_queue_admission(db, owner, job["project"]):
             return
         db.execute("UPDATE jobs SET state = 'queued', message = 'Waiting to start' WHERE id = ?", (job_id,))
@@ -310,8 +327,12 @@ def run_job(job):
             )
         elif kind == "upload":
             report("Importing uploaded MP4")
-            with measure("import"):
-                project = import_source(staged, payload["name"], payload["url"], projects=projects, ideology=ideology)
+            try:
+                with measure("import"):
+                    project = import_source(staged, payload["name"], payload["url"], projects=projects, ideology=ideology)
+            except InvalidVideoUpload:
+                staged.unlink(missing_ok=True)
+                raise
         elif kind == "local" and owner == LOCAL_OWNER:
             report("Importing local MP4")
             path = Path(payload["path"]).expanduser()
@@ -364,7 +385,10 @@ def worker(stop):
                         message, state = run_job(job), "complete"
                     except Exception as error:
                         logging.exception("Could not finish job %s", job["id"])
-                        message = str(error) if job["owner"] == LOCAL_OWNER else "Could not finish processing this recording."
+                        if job["kind"] == "upload" and isinstance(error, InvalidVideoUpload):
+                            message = str(error)
+                        else:
+                            message = str(error) if job["owner"] == LOCAL_OWNER else "Could not finish processing this recording."
                         state = "failed"
                     with database() as db:
                         db.execute("UPDATE jobs SET state = ?, message = ? WHERE id = ?",

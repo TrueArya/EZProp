@@ -75,6 +75,61 @@ class YouTubeInputTest(unittest.TestCase):
         self.assertIsNotNone(unavailable_reason({"availability": "private"}))
         self.assertIsNotNone(unavailable_reason({"age_limit": 18}))
 
+    def test_download_limit_rejects_known_total_streamed_total_or_final_file(self):
+        from youtube import LinkDownloadLimit
+        url = "https://example.com/recording.mp4"
+
+        class Downloader:
+            def __init__(self, options):
+                self.path = Path(options["outtmpl"].replace("%(ext)s", "mp4"))
+                self.progress = options["progress_hooks"][0]
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                pass
+
+            def process_info(self, info):
+                pass
+
+            def extract_info(self, *_args, **_kwargs):
+                self.path.with_suffix(".part").write_bytes(b"partial")
+                if case == "known":
+                    self.process_info({"requested_formats": [{"filesize": 6}, {"filesize": 5}]})
+                if case == "streamed":
+                    for name, status, size in (("video", "downloading", 4), ("video", "finished", 6),
+                                                ("audio", "downloading", 5)):
+                        self.progress({"status": status, "filename": name, "downloaded_bytes": size})
+                if case == "interrupted":
+                    raise DownloadError("Connection interrupted")
+                self.path.write_bytes(b"x" * 11)
+                return {"title": "Test fixture"}
+
+        for case in ("known", "streamed", "final", "interrupted"):
+            with self.subTest(case=case), TemporaryDirectory() as directory, patch(
+                "yt_dlp.YoutubeDL", Downloader
+            ), patch("youtube.shutil.which", return_value="tool"), patch(
+                "youtube.MAX_LINK_DOWNLOAD_BYTES", 10
+            ), patch("youtube.import_source") as import_source:
+                projects = Path(directory)
+                error = RuntimeError if case == "interrupted" else LinkDownloadLimit
+                message = "interrupted" if case == "interrupted" else "limited"
+                with self.assertRaisesRegex(error, message):
+                    import_video_link(url, projects=projects)
+                self.assertEqual(list(projects.iterdir()), [])
+                import_source.assert_not_called()
+
+    def test_progress_allows_exact_limit_and_does_not_double_count_updates(self):
+        from youtube import LinkDownloadLimit, _link_progress_limit
+        with patch("youtube.MAX_LINK_DOWNLOAD_BYTES", 10):
+            check = _link_progress_limit()
+            for status, name, size in (("downloading", "video", 2), ("finished", "video", 6),
+                                       ("finished", "video", 6), ("downloading", "audio", 4)):
+                check({"status": status, "filename": name, "downloaded_bytes": size})
+            with self.assertRaises(LinkDownloadLimit):
+                check({"status": "downloading", "filename": "audio", "downloaded_bytes": 5})
+
     def test_reimports_replace_stale_link_metadata_and_preserve_the_saved_name(self):
         recording = b"same video from every source"
         youtube_url = "https://www.youtube.com/watch?v=yOz3L_bDK6s"

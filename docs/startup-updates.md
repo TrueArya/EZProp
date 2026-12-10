@@ -1,23 +1,10 @@
 # EZProp startup updates
 
-## For EZProp users
-
-The official GitHub source ZIP includes the publisher's public key,
-[ezprop-release-public.xml](../ezprop-release-public.xml), beside **Start EzProp.cmd**.
-Extract the ZIP and leave the file there. On a normal start, EZProp uses it to
-verify signed GitHub Releases before installing them. No GitHub account or
-separate key download is needed. If there's no verified update or you're offline,
-it starts your installed copy.
-
-If you already have an older ZIP copy without a key, get a fresh ZIP from the
-official repository and follow [Setup](setup.md) to keep your data. Git checkouts
-use Git to update. Setup-only commands and already-running copies skip the
-startup updater. EZProp never trusts a key delivered with the update it is checking.
-
-## For the publisher
-
-Only the public key belongs in the source download. Keep the private signing key
-separate. Do not publish a signed bundle older than the current source download.
+A normal Start EzProp launch checks TrueArya/EZProp GitHub Releases **only** if
+a publisher key verified out of band is saved beside the launcher as
+ezprop-release-public.xml. Core setup commands, Git worktrees,
+and already-running app instances skip the updater. The launcher does not
+download or trust a key supplied in the same release it is verifying.
 
 To publish a release, use a trusted, separately stored RSA signing key of at
 least 2048 bits. Provide these three assets at the release: ezprop-update.json,

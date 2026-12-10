@@ -2,7 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
-from speaker_diarization import detect_speaker_turns, read_turns, checked_file
+from speaker_diarization import LIMIT, checked_file, detect_speaker_turns, read_result, read_turns
 
 class NvidiaTests(unittest.TestCase):
     def test_missing_model_never_starts_native_process(self):
@@ -27,6 +27,22 @@ class NvidiaTests(unittest.TestCase):
         for x in ("nan","-1","99"):
             with self.assertRaises(RuntimeError):
                 read_turns(f"SPEAKER f 1 {x} 1 <NA> <NA> speaker_1 <NA> <NA>",3)
+
+    def test_missing_oversized_or_unreadable_result_is_a_recoverable_error(self):
+        with tempfile.TemporaryDirectory() as root:
+            output = Path(root) / "speakers.rttm"
+            for data in (None, bytes((255,)), b" " * (LIMIT + 1)):
+                with self.subTest(size=len(data) if data is not None else None):
+                    if data is not None:
+                        output.write_bytes(data)
+                    with self.assertRaisesRegex(RuntimeError, "valid speaker result"):
+                        read_result(output, 3)
+            output.write_bytes(b"")
+            self.assertEqual(read_result(output, 3), ())
+
+    def test_partial_audio_sample_is_a_recoverable_error(self):
+        with self.assertRaisesRegex(RuntimeError, "audio|Audio"):
+            detect_speaker_turns(bytes(3), Path("."))
 
     def test_silence(self):
         self.assertEqual(read_turns("",3),())

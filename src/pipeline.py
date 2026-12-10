@@ -190,10 +190,14 @@ def probe(path):
     ))
 
 
+class InvalidVideoUpload(ValueError):
+    """The input itself is not a readable video."""
+
+
 def import_source(source, name, source_url, *, projects=None, youtube_id=None, link_host=None, ideology=""):
     """Import a stream or a completed temporary file owned by EzProp."""
     if Path(name).suffix.lower() != ".mp4":
-        raise ValueError("Choose an MP4 file.")
+        raise InvalidVideoUpload("Choose an MP4 file.")
     projects = DATA if projects is None else projects
     source_url = source_url.strip()
     projects.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -219,13 +223,21 @@ def import_source(source, name, source_url, *, projects=None, youtube_id=None, l
             if not source_url or (source_url == metadata.get("url") and not (youtube_id or link_host)):
                 return project
         else:
-            info = probe(staged_source or staging)
-            streams = info["streams"]
+            try:
+                info = probe(staged_source or staging)
+            except (RuntimeError, ValueError) as error:
+                raise InvalidVideoUpload("This MP4 could not be read. Export it again and re-upload it.") from error
+            streams = info.get("streams", [])
             video = next((s for s in streams if s["codec_type"] == "video"), None)
             if not video:
-                raise ValueError("The MP4 must contain a video track.")
+                raise InvalidVideoUpload("The MP4 must contain a video track. Choose another file and upload it.")
             has_audio = any(s["codec_type"] == "audio" for s in streams)
-            duration = float(video.get("duration") or info["format"]["duration"])
+            try:
+                duration = float(video.get("duration") or info["format"]["duration"])
+            except (KeyError, TypeError, ValueError) as error:
+                raise InvalidVideoUpload("This MP4 has no readable duration. Export it again and re-upload it.") from error
+            if not math.isfinite(duration) or duration <= 0:
+                raise InvalidVideoUpload("This MP4 has no readable duration. Export it again and re-upload it.")
             project.mkdir(exist_ok=True)
             if staged_source is not None:
                 # Keep the original staging file until the job records the project ID.
@@ -894,13 +906,18 @@ def render_is_current(project, clip_id, settings=None, *, caption_snapshot=None)
     settings = settings if settings is not None else project_settings(project)[1]
     try:
         saved = read_json(marker)
-    except FileNotFoundError:
+    except (FileNotFoundError, ValueError):
+        # An unreadable preview marker can be rebuilt, just like a missing one.
         return False
     try:
         revision, edited = (caption_snapshot or snapshot(project, clip_id)) if settings.captions else (None, {})
     except ValueError:
         return False
     expected = render_marker(settings, revision if edited.get("edits") else None)
+    if isinstance(saved, dict) and saved.get("speaker_model_unavailable") is True:
+        if (DATA.parent / "models" / "face_landmarker.task").is_file():
+            return False  # A re-render can now use the available model.
+        saved.pop("speaker_model_unavailable")
     return saved == expected or (
         saved == RENDER_VERSION and expected == render_marker(ExportSettings())
     )
@@ -917,11 +934,14 @@ def render(project, clip, words, framing=None, settings=None, *, measure=nullcon
     corrected = effective_words(project, clip, words, saved=snap[1])
     with tempfile.TemporaryDirectory(dir=project) as temp:
         work = Path(temp)
-        encode_clip(project / "source.mp4", clip, corrected, work, settings,
-                    framing=framing, measure=measure)
+        used = encode_clip(project / "source.mp4", clip, corrected, work, settings,
+                           framing=framing, measure=measure)
         target.with_suffix(".render.json").unlink(missing_ok=True)
         os.replace(work / "clip.mp4", target)
-        write_json(target.with_suffix(".render.json"), render_marker(settings, snap[0] if snap[1].get("edits") else None))
+        marker = render_marker(settings, snap[0] if snap[1].get("edits") else None)
+        if used is not None and used.model_unavailable:
+            marker["speaker_model_unavailable"] = True
+        write_json(target.with_suffix(".render.json"), marker)
     return target
 
 
@@ -988,6 +1008,7 @@ def encode_clip(source, clip, words, work, settings, *, size=None, framing=None,
         abs(float(info["format"]["duration"]) - (end - start)) > 1 / FPS
     ):
         raise ValueError("FFmpeg export did not meet the requested size or duration.")
+    return framing
 
 
 def load_transcript(project, duration, report, *, measure=nullcontext):
@@ -1104,6 +1125,9 @@ def find_speaker_exchange(project, words, duration, picks, clips, export, report
         framing = plan_framing(
             run, project / "source.mp4", start, end, words, DATA.parent / "models", export.size
         )
+        if framing.model_unavailable:
+            report("Speaker tracking is unavailable; standard clips can still be generated.")
+            return None
         if not any(abs(start + cut - reply) <= 1.25 for cut in framing.changes):
             continue
         clip.update(

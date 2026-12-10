@@ -15,12 +15,9 @@ class CorrectedWords(list):
     """Retain the untouched cue layout and timing while displaying replacement tokens."""
 
     def __init__(self, original, replacements):
-        super().__init__(original)
+        super().__init__(replacements.get(id(word), word) for word in original)
         self.original = original
-        self.by_identity = {}
-        for index, row in replacements.items():
-            self.by_identity[id(original[index])] = row
-            self[index] = row
+        self.by_identity = replacements
 
 
 def edit_path(project, clip_id):
@@ -155,15 +152,9 @@ def effective_words(project, clip, words, *, saved=_UNREAD):
         return words
     # Use the exact same cue boundaries as the editor, even if a word
     # overlaps the start of the clip or the recording has very long pauses.
-    groups = _groups(clip, words)
-    touched = {id(word) for group in groups if _cue_key(group) in edits for word in group}
-    index = {id(word): offset for offset, word in enumerate(words) if id(word) in touched}
     replacements = {}
-    for group in groups:
+    for group in _groups(clip, words):
         text = edits.get(_cue_key(group))
-        if not isinstance(text, str):
-            continue
-        text = _editor_text(text)
-        for old, new in zip(group, _retime(group, text)):
-            replacements[index[id(old)]] = new
+        if isinstance(text, str):
+            replacements.update(zip(map(id, group), _retime(group, _editor_text(text))))
     return CorrectedWords(words, replacements) if replacements else words

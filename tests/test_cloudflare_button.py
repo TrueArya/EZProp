@@ -12,10 +12,12 @@ class CloudflareButtonTest(TestCase):
                 mock.patch.object(cloud,"connect_using_operator_setup") as connect:
             app=AppTest.from_string(SRC).run()
             self.assertFalse(app.exception)
-            self.assertEqual(len(app.text_input),0)
+            field=app.text_input(key="cloudflare-username-settings")
+            self.assertIn("not sent to Cloudflare",field.proto.help)
+            field.set_value("ClipFan_7")
             app.button(key="cloudflare-connect-settings").click().run()
-            connect.assert_called_once_with()
-            self.assertEqual(len(app.text_input),0)
+            connect.assert_called_once_with(username="ClipFan_7")
+            self.assertEqual(len(app.text_input),1)
             self.assertTrue(any("Connected to the approved" in x.value for x in app.success))
 
     def test_unenrolled_device_opens_password_form_without_uploading(self):
@@ -26,8 +28,11 @@ class CloudflareButtonTest(TestCase):
             app.button(key="cloudflare-connect-settings").click().run()
             self.assertFalse(app.exception)
             self.assertEqual([x.label for x in app.text_input],
-                             ["Cloudflare Worker URL","Reader key","Contributor key (optional)"])
+                             ["Research username (optional)","Cloudflare Worker URL","Reader key","Contributor key (optional)"])
             connect.assert_not_called()
+            app.text_input(key="cloudflare-username-settings").set_value("Example_7")
+            next(b for b in app.button if b.label=="Verify and connect").click().run()
+            connect.assert_called_once_with("", "", "", username="Example_7")
 
     def test_automatic_setup_never_requires_a_contributor_key(self):
         with mock.patch.dict(os.environ, {"EZPROP_RESEARCH_ORIGIN":"https://private.example.workers.dev",
@@ -37,4 +42,4 @@ class CloudflareButtonTest(TestCase):
                 mock.patch.object(cloud,"connect") as connect:
             self.assertTrue(cloud.operator_setup_available())
             cloud.connect_using_operator_setup()
-            connect.assert_called_once_with("https://private.example.workers.dev","a"*64,"")
+            connect.assert_called_once_with("https://private.example.workers.dev","a"*64,"",username="")

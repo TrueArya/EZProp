@@ -1,4 +1,8 @@
 import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, Mock, patch
+
+from speaker_framing import fit_full_source, plan_framing
 
 import numpy as np
 
@@ -70,3 +74,62 @@ class SpeakerFramingTest(unittest.TestCase):
         rows[:, :15] = 0.15
         rows[:, 24:74] = 0.8
         self.assertEqual(picture_band(rows, 0.39, 0.52, 0.33), (0.24, 0.74))
+
+    def test_planner_fits_full_source_when_analysis_has_no_frames(self):
+        source = Path("fixture.mp4")
+        run = Mock(return_value=b"")
+        result = plan_framing(run, source, 3, 9, [], Path("fixture-models"), (720, 1280))
+        self.assertEqual(result.video_filter, fit_full_source(720, 1280))
+        self.assertEqual(result.changes, ())
+        self.assertIn(source, run.call_args.args)
+        self.assertIn("6.000000000", run.call_args.args)
+
+    def test_offline_missing_model_preserves_full_frame_but_bad_checksum_fails(self):
+        from tempfile import TemporaryDirectory
+        from requests import ConnectionError
+
+        run = Mock(return_value=b"fixture")
+        with TemporaryDirectory() as temp:
+            models = Path(temp) / "models"
+            with patch("speaker_framing.requests.get", side_effect=ConnectionError("offline")):
+                result = plan_framing(run, Path("source.mp4"), 0, 1, [], models)
+            self.assertTrue(result.model_unavailable)
+            self.assertEqual(result.changes, ())
+            self.assertEqual(result.video_filter, fit_full_source(720, 1280))
+            self.assertFalse(models.exists())
+            bad = Mock(content=b"incorrect checksum")
+            with patch("speaker_framing.requests.get", return_value=bad):
+                with self.assertRaisesRegex(ValueError, "checksum"):
+                    plan_framing(run, Path("source.mp4"), 0, 1, [], models)
+            self.assertFalse(models.exists())
+
+    def test_planner_tracks_two_speakers_and_returns_a_timed_crop(self):
+        import mediapipe as mp
+
+        frames = 5 * SAMPLE_FPS
+        video = MagicMock()
+        decoded = []
+        for index in range(frames):
+            rgb = np.full((36, 64, 3), 32 + index, dtype=np.uint8)
+            frame = Mock(width=64, height=36)
+            frame.to_ndarray.return_value = rgb
+            decoded.append(frame)
+        video.__enter__.return_value.decode.return_value = decoded
+
+        def detect(_mp, _landmarker, rgb, _regions):
+            index = int(rgb[0, 0, 0]) - 32
+            left_mouth = 0.1 * (index % 2) if index < 2 * SAMPLE_FPS else 0
+            right_mouth = 0.1 * (index % 2) if index >= 2 * SAMPLE_FPS else 0
+            return [Face(.25, .42, .18, left_mouth), Face(.75, .52, .18, right_mouth)]
+
+        with (patch("av.open", return_value=video),
+              patch("speaker_framing.model_path", return_value=Path("unused.task")),
+              patch.object(mp.tasks.vision.FaceLandmarker, "create_from_options"),
+              patch("speaker_framing.detect_faces", side_effect=detect)):
+            result = plan_framing(Mock(return_value=b"fixture"), Path("source.mp4"),
+                                  10, 15, [(10, 15, "speech")], Path("fixture-models"))
+        self.assertEqual(len(result.changes), 1)
+        self.assertAlmostEqual(result.changes[0], 2, delta=.35)
+        self.assertIn("0.250000", result.video_filter)
+        self.assertIn("0.750000", result.video_filter)
+        self.assertIn("scale=720:1280", result.video_filter)

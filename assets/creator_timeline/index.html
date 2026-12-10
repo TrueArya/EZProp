@@ -44,7 +44,7 @@ button{border-color:#59455e;background:#302535}
 </style>
 </head>
 <body>
-<div class="toolbar" role="group" aria-label="Timeline controls"><div class="scale" role="group" aria-label="Timeline zoom"><button id="zoomout" title="Zoom out" aria-label="Zoom out">&minus;</button><button id="fit" title="Fit project to width">Fit</button><button id="zoomin" title="Zoom in" aria-label="Zoom in">+</button><span id="zoom-level" class="hint"></span></div><button id="split" type="button" disabled title="Leave at least half a second on each side">Split at playhead</button><span id="status" class="hint"></span><span id="time" aria-live="polite"></span></div>
+<div class="toolbar" role="group" aria-label="Timeline controls"><div class="scale" role="group" aria-label="Timeline zoom"><button id="zoomout" title="Zoom out" aria-label="Zoom out">&minus;</button><button id="fit" title="Fit project to width">Fit</button><button id="zoomin" title="Zoom in" aria-label="Zoom in">+</button><span id="zoom-level" class="hint"></span></div><button id="split" type="button" disabled title="Leave at least half a second on each side">Split at playhead</button><button id="prev-scene" type="button" disabled title="Previous scene ([)" aria-keyshortcuts="[">Previous scene</button><button id="next-scene" type="button" disabled title="Next scene (])" aria-keyshortcuts="]">Next scene</button><span id="status" class="hint"></span><span id="time" aria-live="polite"></span></div>
 <div class="viewport" id="viewport"><div class="layout" id="layout"></div></div>
 <label class="seekbar">Playhead <input id="seek" type="range" min="0" max="0" step=".01" value="0"></label>
 <script>
@@ -65,6 +65,15 @@ function snapped(seconds, width, anchors){
   return Math.abs(closest-seconds)<=limit ? closest : seconds;
 }
 const edges=()=>[0,...args.scenes.map(s=>s.end)];
+function sceneBoundary(direction){
+  const starts=args?.scenes?.map(scene=>scene.start).filter(Number.isFinite) ?? [];
+  return direction<0 ? starts.findLast(start=>start<current-.03)
+                     : starts.find(start=>start>current+.03);
+}
+function jumpScene(direction){
+  const target=sceneBoundary(direction);
+  if(target!==undefined)position(target,true);
+}
 function splitAvailable(){
   return args.can_split && args.scenes.some(s=>current>=s.start+.5 && current<=s.end-.5);
 }
@@ -72,6 +81,8 @@ function position(sec,commit){
   current=Math.min(args.duration,Math.max(0,sec));
   $("time").textContent=clock(current)+" / "+clock(args.duration);
   $("split").disabled=!splitAvailable();
+  $("prev-scene").disabled=sceneBoundary(-1)===undefined;
+  $("next-scene").disabled=sceneBoundary(1)===undefined;
   seek.value=current;
   seek.setAttribute("aria-valuetext",clock(current));
   if(needle&&ruler) needle.style.left=(ruler.offsetLeft+ruler.clientWidth*current/Math.max(.001,args.duration))+"px";
@@ -248,6 +259,16 @@ $("zoomout").onclick=()=>setZoom(Math.max(1,zoom/2));
 $("zoomin").onclick=()=>setZoom(Math.min(4,zoom*2));
 $("fit").onclick=()=>setZoom(1);
 $("split").onclick=()=>{if(args && splitAvailable())action("split",{seconds:current});};
+$("prev-scene").onclick=()=>jumpScene(-1);
+$("next-scene").onclick=()=>jumpScene(1);
+document.addEventListener("keydown",ev=>{
+  if(!args || ev.defaultPrevented || ev.ctrlKey || ev.metaKey || ev.altKey ||
+     ev.target?.isContentEditable || ev.target?.closest?.("input, textarea, select"))return;
+  if(ev.key==="[" || ev.key==="]"){
+    ev.preventDefault();
+    jumpScene(ev.key==="[" ? -1 : 1);
+  }
+});
 seek.addEventListener("pointerdown",()=>{scrub=true;});
 seek.addEventListener("pointerup",()=>{scrub=false;});
 seek.addEventListener("pointercancel",()=>{scrub=false;});

@@ -331,24 +331,38 @@ def report(state, now):
             "metrics": metrics}
 
 
-def quota_cycle(path, stop, now, sources=None, youtube=None, *, batch_limit=None, reset_at=None, extra=False):
-    from pipeline import write_json
-    from social_suggestions import CHANNELS, read_cache, recent_posts, scrape_public_shorts
-    state = read_cache(path)
-    history = {p["id"]: p for p in recent_posts(state,now) if "id" in p and usable_twitch(p, now)}
-    fresh_ids = {p["id"] for p in coverage(state,now) if p["id"] in history}
-    cycle_ids = set()
+def _quota_context(state,now,reset_at):
+    from social_suggestions import recent_posts
+    history={p["id"]:p for p in recent_posts(state,now) if "id" in p and usable_twitch(p,now)}
+    fresh={p["id"] for p in coverage(state,now) if p["id"] in history}
     for key in tuple(history):
         if key.startswith("YouTube:") and key.split(":",1)[1] in history:
             history.pop(key.split(":",1)[1])
-    fresh_ids.intersection_update(history)
+    fresh.intersection_update(history)
+    used=len(fresh) if reset_at is None else sum(history[key]["observed_at"]>=reset_at for key in fresh)
+    return history,fresh,max(0,TARGET-used)
+
+
+def manual_allowance(path,state,now):
+    reset_at=active_quota_reset(path,now)
+    _,fresh,remaining=_quota_context(state,now,reset_at)
+    return len(fresh),remaining,reset_at
+
+
+def quota_cycle(path, stop, now, sources=None, youtube=None, *, batch_limit=None, reset_at=None, extra=False,
+                unlimited=False, on_saved=None):
+    from pipeline import write_json
+    from social_suggestions import CHANNELS, read_cache, scrape_public_shorts
+    state = read_cache(path)
+    history,fresh_ids,remaining=_quota_context(state,now,reset_at)
+    cycle_ids = set()
+    saved_ids = set()
     channels = tuple(dict.fromkeys((*CHANNELS, *YT_EXTRA)))
     start = state["next_group"] % len(channels)
     next_group = start
     initial = len(fresh_ids)
-    used = initial if reset_at is None else sum(history[key]["observed_at"] >= reset_at for key in fresh_ids)
-    remaining = max(0, TARGET - used)
-    ceiling = initial + min(remaining, batch_limit if batch_limit is not None else TARGET)
+    cap = batch_limit if batch_limit is not None else TARGET
+    ceiling = initial + (cap if unlimited else min(remaining,cap))
     if initial >= ceiling or stop.is_set():
         return initial
     alternate = batch_limit is not None and research_slot(now)[0] % 2 != 0
@@ -383,6 +397,9 @@ def quota_cycle(path, stop, now, sources=None, youtube=None, *, batch_limit=None
                        reverse=True)[:700]
         write_json(path, {"posts": posts, "checked": state["checked"] if extra else now,
                           "next_group": next_group, "quota_version": 2 if batch_limit is not None else 1})
+        if on_saved is not None:
+            saved_ids.update(post["id"] for post in posts if post["id"] in cycle_ids)
+            on_saved(len(saved_ids))
         try:
             from research_library import archive_posts, enabled
             if enabled():

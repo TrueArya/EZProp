@@ -9,11 +9,10 @@ import subprocess
 import textwrap
 import wave
 from dataclasses import dataclass
-from html import escape
 from pathlib import Path
 
-from clip_export import srt_timestamp
-from pipeline import ASPECT_RATIOS, DEFAULT_ASPECT, DEFAULT_RESOLUTION, output_size
+from clip_export import render_srt
+from pipeline import ASPECT_RATIOS, DEFAULT_ASPECT, DEFAULT_RESOLUTION, output_size, write_json
 from update_control import protect_work
 from creator_import_tracks import combine_cues, offset_cues, read_srt
 from creator_credits import CARD_SECONDS, card_image, visual_credits
@@ -302,13 +301,25 @@ def _scene(scene,size,root,speech,voice_signature):
     path=root/_key(scene,size,voice_signature)
     marker=path/"result.json"
     if marker.is_file() and (path/"scene.wav").is_file() and (path/"scene.mp4").is_file():
-        os.utime(marker,None)
-        return path,json.loads(marker.read_text(encoding="utf-8"))
+        try:
+            value = json.loads(marker.read_text(encoding="utf-8"))
+        except (ValueError, OSError, RecursionError):
+            value = None
+        if (isinstance(value, dict) and type(value.get("frames")) is int
+                and 0 < value["frames"] <= MAX_DURATION * FPS
+                and isinstance(value.get("cues"), list)
+                and all(isinstance(cue, list) and len(cue) == 3
+                        and all(type(t) in (int, float) and 0 <= t <= MAX_DURATION for t in cue[:2])
+                        and cue[0] < cue[1] and isinstance(cue[2], str)
+                        for cue in value["cues"])):
+            os.utime(marker, None)
+            return path, value
+        marker.unlink(missing_ok=True)
     path.mkdir(exist_ok=True)
     frames,cues=_scene_voice(scene.narration,path,speech,scene.hold)
     _scene_video(scene,size,frames,path)
     value={"frames":frames,"cues":cues}
-    marker.write_text(json.dumps(value),encoding="utf-8")
+    write_json(marker, value)
     return path,value
 
 
@@ -547,9 +558,8 @@ def build(scenes,root,aspect=DEFAULT_ASPECT,caption_mode="Burned in",music=None,
                 extra_cues=combine_cues(generated,extra_cues)
                 (output/"voice-captions.json").write_text(json.dumps(relative),encoding="utf-8")
         all_cues=combine_cues(all_cues,extra_cues)
-        (output/"video.srt").write_text("\n\n".join(
-            f"{i}\n{srt_timestamp(round(a*1000))} --> {srt_timestamp(round(b*1000))}\n{escape(line,quote=False)}"
-            for i,(a,b,line) in enumerate(all_cues,1))+"\n",encoding="utf-8")
+        (output/"video.srt").write_text(
+            render_srt((round(a*1000), round(b*1000), line) for a,b,line in all_cues), encoding="utf-8")
         if caption_mode=="Burned in" and all_cues:
             (output/"video.ass").write_text(captions_ass(all_cues,style,size),encoding="utf-8")
             source_ref=video_ref if video_ref.startswith("[") else f"[{video_ref}]"
@@ -561,7 +571,7 @@ def build(scenes,root,aspect=DEFAULT_ASPECT,caption_mode="Burned in",music=None,
         credits="\n\n".join(credit_entries)
         metadata=["-metadata",f"comment={credits}"] if credits else []
         if credits:
-            (output/"credits.txt").write_text(("Media credits" if music and music.credit else "Visual credits")
+            (output/"credits.txt").write_text(("Media credits" if audio_credits else "Visual credits")
                                               +"\n\n"+credits+"\n",encoding="utf-8")
         ff([*inputs,*filter_args,"-map",video_ref,"-map",audio_ref,*video_args,"-c:a","aac","-b:a","160k","-t",f"{duration:.6f}",
             "-map_metadata","-1",*metadata,"-movflags","+faststart","video.mp4"],output,timeout=300 if min(size) >= 1440 else 100)

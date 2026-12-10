@@ -88,6 +88,32 @@ class CreatorAudioTest(unittest.TestCase):
             self.assertLess(max(sample),24)
             ff(["-xerror","-i",movie,"-f","null","-"],root)
 
+    @unittest.skipUnless(shutil.which(os.getenv("FFMPEG", "ffmpeg")), "FFmpeg required")
+    def test_export_credit_heading_matches_media_type(self):
+        from PIL import Image
+        from video_creator import AudioTrack
+
+        picture = io.BytesIO()
+        Image.new("RGB", (16, 16)).save(picture, format="PNG")
+        visual = Media("image.png", picture.getvalue(), "Image creator", True)
+        audio = Media("music.wav", wave_bytes(), "Audio creator", True)
+        for case, scene, options, heading, expected in (
+            ("extra lane", Scene("Scene", "", hold=.5), {"audio_tracks": [AudioTrack(audio)]},
+             "Media credits", ["Audio creator"]),
+            ("main lane", Scene("Scene", "", hold=.5), {"music": audio},
+             "Media credits", ["Audio creator"]),
+            ("both kinds", Scene("Scene", "", visual, hold=.5), {"audio_tracks": [AudioTrack(audio)]},
+             "Media credits", ["Image creator", "Audio creator"]),
+            ("visual only", Scene("Scene", "", visual, hold=.5), {},
+             "Visual credits", ["Image creator"]),
+        ):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                folder, _ = build([scene], Path(tmp), caption_mode="Off", **options)
+                credits = (folder / "credits.txt").read_text(encoding="utf-8")
+                self.assertEqual(credits.splitlines()[0], heading)
+                for creator in expected:
+                    self.assertIn(creator, credits)
+
     def test_audio_widget_mounts_and_uses_license_checked_results(self):
         from streamlit.testing.v1 import AppTest
         with tempfile.TemporaryDirectory() as d, patch.dict(os.environ, {

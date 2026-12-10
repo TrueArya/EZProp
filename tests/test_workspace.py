@@ -75,6 +75,32 @@ class WorkspaceTest(unittest.TestCase):
         retry_job(self.owner, first)
         self.assertEqual(list_jobs(self.owner)[0]["state"], "queued")
 
+    def test_duplicate_link_clicks_reuse_only_matching_active_job(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from jobs import update_link_details
+
+        url = "https://example.invalid/recording"
+        with database():
+            pass
+        gate = threading.Barrier(2)
+        def submit(click):
+            gate.wait(timeout=5)
+            return enqueue(LOCAL_OWNER, "link", "Video link",
+                           {"url": url if click else " " + url + " ", "defaults": {"count": 2}})
+        with ThreadPoolExecutor(2) as pool:
+            first, second = pool.map(submit, range(2))
+        self.assertEqual(first, second)
+        self.assertEqual(len(list_jobs(LOCAL_OWNER)), 1)
+        self.assertEqual(claim_job()["id"], first)
+        update_link_details(first, "Recording title", "https://example.invalid/preview")
+        payload = {"url": url, "defaults": {"count": 2}}
+        self.assertEqual(enqueue(LOCAL_OWNER, "link", "Video link", payload), first)
+        changed = enqueue(LOCAL_OWNER, "link", "Video link", {**payload, "defaults": {"count": 3}})
+        self.assertNotEqual(changed, first)
+        with database() as db:
+            db.execute("UPDATE jobs SET state = 'complete' WHERE id = ?", (first,))
+        self.assertNotIn(enqueue(LOCAL_OWNER, "link", "Video link", payload), (first, changed))
+
     def test_link_details_are_visible_before_the_import_finishes(self):
         url = "https://example.com/recording"
         thumbnail = "https://example.com/preview.jpg"

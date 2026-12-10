@@ -23,7 +23,22 @@ from youtube import add_engagement_counts, link_thumbnail, unavailable_reason, v
 
 # Publisher bylines and known handles are compared exactly after normalization.
 # A mention in a title is not publisher identity.
+HEALTH_TOPIC = "Health & Medicine"
+VETTED_BROWSE_ARCHIVES = {
+    'PBS American Experience': ("History", 'UC5zrlRzhT_cFI9zT6uQSijg'),
+    'NIH VideoCast': (HEALTH_TOPIC, 'UCgyzPgagPZxXM8dOAjE9B2w'),
+    'Penn Museum': ("History", 'UCiiElpwq-jZMlEDJlWaPBlg'),
+    'TED-Ed': ("History", 'UCsooa4yRKGN_zEE8iknghZA'),
+    'Institute for the Study of Ancient Cultures': ("History", 'UCitjN1GDlEVcLz-fAy5VIpg'),
+    'Warner Bros. Classics': ("History", 'UCU0rIMU3k_AsVA8d6N1B03w'),
+}
+_VETTED_BROWSE_IDS = frozenset(channel for _, channel in VETTED_BROWSE_ARCHIVES.values())
 SOURCE_ONLY_PUBLISHERS = frozenset({
+    'americanexperiencepbs', 'instituteforthestudyofancientcultures', 'nihvideocast', 'pbsamericanexperience', 'pennmuseum', 'teded', 'theinstituteforthestudyofancientcultures', 'warnerbrosclassics',
+    'libraryofcongress',
+    'loc',
+    'usnationalarchives',
+    'nationalarchives',
     "foxnews", "foxbusiness", "reasontv", "reason", "reasonmagazine",
     "aljazeera", "aljazeeraenglish", "ligonier", "ligonierministries",
     "americanbattlefieldtrust", "battlefieldtrust", "historicroyalpalaces",
@@ -36,12 +51,13 @@ SOURCE_ONLY_PUBLISHERS = frozenset({
     "unitednationsaudiovisuallibraryofinternationallaw",
 })
 SOURCE_ONLY_DOMAINS = (
+    "loc.gov", "archives.gov",
     "foxnews.com", "foxbusiness.com", "reason.com", "reason.tv", "aljazeera.com",
     "ligonier.org", "battlefields.org", "hrp.org.uk", "cbn.com", "cbnnews.com",
     "oann.com", "fandango.com", "movieclips.com", "focusfeatures.com",
     "ap.org", "apnews.com", "aparchive.com", "reuters.com", "reutersconnect.com", "oyc.yale.edu",
 )
-SOURCE_ONLY_CHANNELS = frozenset({"UCXIJgqnII2ZOINSWNOGFThA", "UC0uVZd8N7FfIZnPu0y7o95A",
+SOURCE_ONLY_CHANNELS = frozenset({'UCbObxjfi3W9YKnDS0PgadNA', 'UCnAsiniI4DF7vAAe7omWWFQ', "UCXIJgqnII2ZOINSWNOGFThA", "UC0uVZd8N7FfIZnPu0y7o95A",
                                   "UCNye-wNBqNL5ZzHSJj3l8Bg", "UC_giJ3xlEL9jUF1YfJdzzuQ"})
 
 
@@ -49,7 +65,7 @@ def publisher_source_only(*names, urls=()):
     for name in names:
         if not isinstance(name, str):
             continue
-        if name in SOURCE_ONLY_CHANNELS:
+        if name in SOURCE_ONLY_CHANNELS or name in _VETTED_BROWSE_IDS:
             return True
         key = "".join(ch for ch in normalize("NFKC", name).casefold() if ch.isalnum())
         if key in SOURCE_ONLY_PUBLISHERS:
@@ -88,13 +104,13 @@ def story_source_only(story):
     )
 
 
-HEALTH_TOPIC = "Health & Medicine"
 HEALTH_FEED_TYPES = {
     "FDA MedWatch": "Safety alert", "UK MHRA": "Safety alert",
     "European Medicines Agency": "Regulatory update", "FDA video": "Explainer / briefing",
     "FDA social media toolkit": "Downloadable video",
 }
 FEEDS = {
+    'Library of Congress Folklife': ('History', 'https://blogs.loc.gov/folklife/feed/'),
     "FDA MedWatch": (HEALTH_TOPIC, "https://www.fda.gov/about-fda/contact-fda/stay-informed/rss-feeds/medwatch/rss.xml"),
     "UK MHRA": (HEALTH_TOPIC, "https://www.gov.uk/drug-device-alerts.atom"),
     "European Medicines Agency": (HEALTH_TOPIC, "https://www.ema.europa.eu/en/new-human-medicine-new.xml"),
@@ -142,7 +158,13 @@ RIGHT_LEANING_ARCHIVES = {
     "MyronGainesX (Kick)": "https://kick.com/myrongainesx/videos",
     "True Conservative Minutes (Kick)": "https://kick.com/true-conservative-minutes/videos",
 }
+RIGHT_LEANING_FEED_PUBLISHERS = frozenset({"Fox News", "Sky News Australia", "ReasonTV"})
+DISCOVER_RIGHT_LEANING_PUBLISHERS = frozenset(RIGHT_LEANING_ARCHIVES) | RIGHT_LEANING_FEED_PUBLISHERS
 VIDEO_ARCHIVES = {
+    **{source: (topic, f"https://www.youtube.com/channel/{channel}/videos")
+       for source, (topic, channel) in VETTED_BROWSE_ARCHIVES.items()},
+    'Library of Congress': ("History", "https://www.youtube.com/channel/UCbObxjfi3W9YKnDS0PgadNA/videos"),
+    'US National Archives': ("History", "https://www.youtube.com/channel/UCnAsiniI4DF7vAAe7omWWFQ/videos"),
     "FDA video": (HEALTH_TOPIC, "https://www.youtube.com/channel/UC_giJ3xlEL9jUF1YfJdzzuQ/videos"),
     "Federal Reserve": ("Economics", "@federalreserve"),
     "International Monetary Fund": ("Economics", "@IMF"),
@@ -420,7 +442,7 @@ def group_stories(stories):
 
 
 def collect_feeds(*, include_pbs, recordings_only=False):
-    names = [source for source in FEEDS if include_pbs or source != "PBS NewsHour"]
+    names = [source for source in FEEDS if include_pbs or source not in {"PBS NewsHour", "PBS American Experience"}]
     stories, unavailable = [], []
     with ThreadPoolExecutor(max_workers=len(names)) as pool:
         pending = {source: pool.submit(fetch_feed, source) for source in names}
@@ -493,7 +515,7 @@ def valid_count(value):
     return value if type(value) is int and value >= 0 else None
 
 
-def rank_stories(stories, *, query=(), order="Top stories", now=None):
+def rank_stories(stories, *, query=(), order="Top stories", now=None, learned=None, prefer_youtube=False):
     now = now or datetime.now(timezone.utc)
     if isinstance(query, str):
         query = query.casefold().split()
@@ -527,8 +549,21 @@ def rank_stories(stories, *, query=(), order="Top stories", now=None):
             return recency, top
         if order == "Most viewed":
             return (views is not None, views or 0, top)
+        if (prefer_youtube and order in {"Top stories", "Right-leaning first"}
+                and story.recording and (not tokens or matched)):
+            try:
+                video_id(story.recording)
+            except ValueError:
+                pass  # Other platforms or lookalike hosts get no YouTube boost.
+            else:
+                # A small preference, weighted toward recent uploads. Labels describe
+                # the existing publisher grouping, not individual videos or viewers.
+                bonus = .32 + (.22 if story.source in DISCOVER_RIGHT_LEANING_PUBLISHERS else 0)
+                top += bonus * (.4 + .6 * freshness)
         if order == "Right-leaning first":
-            return (story.source in RIGHT_LEANING_ARCHIVES, top, recency)
+            return (story.source in DISCOVER_RIGHT_LEANING_PUBLISHERS, top, recency)
+        if learned and order == "Top stories" and story.recording and (not tokens or matched):
+            top += max(0,min(.12,learned.get(story.recording,0)))
         return (top, recency)
 
     return sorted(stories, key=score, reverse=True)
@@ -717,6 +752,8 @@ def snapshot_details(stories):
 
 
 def fetch_archive(source, topic, channel, history_tags=(), *, limit=ARCHIVE_SIZE):
+    if source in VETTED_BROWSE_ARCHIVES:
+        limit = min(limit, 30)
     from yt_dlp import YoutubeDL
 
     archive_url = channel

@@ -120,12 +120,64 @@ def clear_history():
         st.session_state.pop(key, None)
 
 
+def native_timeline(rows, tracks, generation, snap, can_split):
+    """Keep core timeline operations available when the drag widget cannot load."""
+    from uuid import uuid4
+
+    state = st.session_state
+    st.info("The drag-and-drop timeline couldn’t load on this PC. You can still edit and split scenes using these controls.")
+    scenes = {scene["id"]: scene for scene in tracks["scenes"]}
+    current = state.get("create-selected", rows[0])
+    key = f"creator-native-{generation}"
+    selected = st.selectbox("Timeline scene", rows, index=rows.index(current) if current in rows else 0,
+                            format_func=lambda item: scenes[item]["title"], key=key+"-scene")
+    if selected != current:
+        chosen = scenes[selected]
+        state[key+"-playhead"] = chosen["start"]
+        return {"id": uuid4().hex, "type": "seek", "scene": selected, "seconds": chosen["start"]}
+    maximum = float(tracks["duration"])
+    if maximum <= 0:
+        return None
+    shown = min(maximum, max(0., float(state.get("create-playhead", 0.))))
+    playhead_key = key + "-playhead"
+    if playhead_key not in state or state[playhead_key] > maximum:
+        state[playhead_key] = shown
+    seconds = st.number_input("Playhead (seconds)", min_value=0., max_value=maximum,
+                              step=.1, key=playhead_key)
+    if snap:
+        boundaries = [scene["start"] for scene in scenes.values()] + [tracks["story_duration"]]
+        near = min(boundaries, key=lambda item: abs(item - seconds))
+        if abs(near - seconds) <= .15:
+            seconds = near
+    jump, split = st.columns(2)
+    if jump.button("Set playhead", key=key+"-seek"):
+        scene = next((scene["id"] for scene in scenes.values() if scene["start"] <= seconds < scene["end"]), selected)
+        return {"id": uuid4().hex, "type": "seek", "seconds": seconds, "scene": scene}
+    can_cut = can_split and any(scene["start"]+.5 <= seconds <= scene["end"]-.5 for scene in scenes.values())
+    if split.button("Split at playhead", disabled=not can_cut, key=key+"-split"):
+        return {"id": uuid4().hex, "type": "split", "seconds": seconds}
+    st.caption("Reorder scenes with Move up or Move down. Set track offsets in Audio or Voice & captions.")
+    return None
+
+
 def show_timeline(rows, tracks, *, generation, preview, snap=False, can_split=False):
     state = st.session_state
-    result = _timeline(**tracks, preview=preview, snap=snap, can_split=can_split,
-                       selected=state.get("create-selected", rows[0]),
-                       playhead=min(state.get("create-playhead", 0.), tracks["duration"]),
-                       key=f"creator-timeline-{generation}", default=None)
+    result = None
+    if not state.get("creator-timeline-native"):
+        try:
+            result = _timeline(**tracks, preview=preview, snap=snap, can_split=can_split,
+                               selected=state.get("create-selected", rows[0]),
+                               playhead=min(state.get("create-playhead", 0.), tracks["duration"]),
+                               key=f"creator-timeline-{generation}", default=None)
+        except ImportError as error:
+            # Windows may block the optional compiled dataframe dependency used
+            # by the drag-and-drop widget. Do not modify policy or try to load it
+            # another way. Use native controls in this browser session instead.
+            if "Application Control policy" not in str(error):
+                raise
+            state["creator-timeline-native"] = True
+    if state.get("creator-timeline-native"):
+        result = native_timeline(rows, tracks, generation, snap, can_split)
     if not isinstance(result, dict):
         return
     nonce = result.get("id")

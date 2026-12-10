@@ -13,6 +13,32 @@ from pipeline import DATA, import_source, read_json, write_json
 YOUTUBE_HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com"}
 ENGAGEMENT_FIELDS = ("view_count", "like_count", "dislike_count")
 VIDEO_ID = re.compile(r"[\w-]{11}", flags=re.ASCII)
+MAX_LINK_DOWNLOAD_BYTES = 1024 ** 3
+_LINK_LIMIT_MESSAGE = "Video link downloads are limited to 1 GiB. Choose a shorter video."
+
+
+class LinkDownloadLimit(ValueError):
+    pass
+
+
+def _check_link_size(size):
+    if type(size) is int and size > MAX_LINK_DOWNLOAD_BYTES:
+        raise LinkDownloadLimit(_LINK_LIMIT_MESSAGE)
+
+
+def _link_progress_limit():
+    component_bytes = {}
+
+    def check(status):
+        if status.get("status") not in {"downloading", "finished"}:
+            return
+        size = status.get("downloaded_bytes")
+        if type(size) is int and size >= 0:
+            name = status.get("filename") or status.get("tmpfilename") or ""
+            component_bytes[name] = max(component_bytes.get(name, 0), size)
+            _check_link_size(sum(component_bytes.values()))
+
+    return check
 
 
 def video_post_date(entry):
@@ -155,6 +181,9 @@ def import_video_link(url, *, projects=None, measure=nullcontext, ideology="", o
             return super().process_ie_result(ie_result, download, extra_info)
 
         def process_info(self, info_dict):
+            parts = info_dict.get("requested_formats") or [info_dict]
+            _check_link_size(sum(part["filesize"] for part in parts
+                                 if type(part.get("filesize")) is int and part["filesize"] > 0))
             if on_details is not None:
                 on_details(info_dict.get("title"), link_thumbnail(info_dict.get("thumbnail"), identifier))
             return super().process_info(info_dict)
@@ -223,6 +252,7 @@ def import_video_link(url, *, projects=None, measure=nullcontext, ideology="", o
             "retries": 2,
             "fragment_retries": 2,
             "concurrent_fragment_downloads": 4,
+            "progress_hooks": [_link_progress_limit()],
             "quiet": True,
             "noprogress": True,
         }
@@ -235,6 +265,7 @@ def import_video_link(url, *, projects=None, measure=nullcontext, ideology="", o
         if not video.is_file():
             reason = unavailable_reason(info or {})
             raise ValueError(reason or "This link did not provide an accessible video file.")
+        _check_link_size(video.stat().st_size)
         fallback = identifier or host
         if on_details is not None:
             on_details((info or {}).get("title"), link_thumbnail((info or {}).get("thumbnail"), identifier))

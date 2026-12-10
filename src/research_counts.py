@@ -1,7 +1,6 @@
 """Device-only labels and a minimal approved, shared count."""
 import json
 from collections import Counter
-from pathlib import Path
 
 MAX_TOTAL = 100_000
 MAX_METADATA_BYTES = 64
@@ -41,15 +40,6 @@ def decode(raw):
         raise ValueError("Only the approved total is accepted.")
     encode(data["n"])
     return data["n"]
-
-def publish_payload(path):
-    """Generate the entire reader-facing document from reviewed curator data."""
-    from research_library import load_bundle
-    path = Path(path)
-    if not path.is_file() or path.is_symlink():
-        raise ValueError("Use a regular curator snapshot.")
-    return encode(approved_count(load_bundle(path, snapshot=True)))
-
 
 def study_counts(rows):
     """Count observed patterns in the already-deduplicated, device-only study."""

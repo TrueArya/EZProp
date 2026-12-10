@@ -332,6 +332,20 @@ class RenderCacheTest(unittest.TestCase):
                 resolution=export.resolution, speaker_colors=True,
             )))
 
+    def test_unreadable_render_marker_is_stale(self):
+        with TemporaryDirectory() as temporary:
+            project = Path(temporary)
+            target = clip_file(project, 1)
+            target.write_bytes(b"saved video")
+            marker = target.with_suffix(".render.json")
+            for damaged in (b"{", bytes((255,)), b""):
+                with self.subTest(damaged=damaged):
+                    marker.write_bytes(damaged)
+                    self.assertFalse(render_is_current(project, 1))
+                    self.assertEqual(target.read_bytes(), b"saved video")
+            write_json(marker, render_marker(ExportSettings()))
+            self.assertTrue(render_is_current(project, 1))
+
     def test_only_old_speaker_caption_renders_need_refreshing(self):
         with TemporaryDirectory() as temporary:
             project = Path(temporary)

@@ -69,6 +69,14 @@ def srt_timestamp(milliseconds):
     return f"{hours:02}:{minutes:02}:{seconds:02},{fraction:03}"
 
 
+def render_srt(cues):
+    """Serialize (start_ms, end_ms, text) cues in their existing order."""
+    return "\n\n".join(
+        f"{i}\n{srt_timestamp(start)} --> {srt_timestamp(end)}\n{escape(text, quote=False)}"
+        for i, (start, end, text) in enumerate(cues, 1)
+    ) + "\n"
+
+
 def srt_captions(words, start, end):
     groups = [group for _, group in caption_cues(words, start, end)]
     cues = []
@@ -78,10 +86,10 @@ def srt_captions(words, start, end):
         right = round((min(end, next_start, group[-1][1]) - start) * 1000)
         text = " ".join(filter(None, (" ".join(word[2].split()) for word in group)))
         if right > left and text:
-            cues.append(f"{len(cues) + 1}\n{srt_timestamp(left)} --> {srt_timestamp(right)}\n{escape(text, quote=False)}\n")
+            cues.append((left, right, text))
     if not cues:
         raise ValueError("This clip has no timed captions.")
-    return "\n".join(cues)
+    return render_srt(cues)
 
 
 @protect_work

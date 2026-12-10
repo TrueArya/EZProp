@@ -79,8 +79,14 @@ def contribution_folder():
     return folder
 
 
-def _send_contribution(destination, rows):
+def _send_contribution(destination, rows, *, posts=(), media=(), now=None):
     if isinstance(destination, str):
+        if posts and research_cloud.learning_ready(destination):
+            from research_brain import build_submission
+            raw=build_submission(rows,posts,now=now,media=media)
+            if len(raw)<=MAX_BYTES and raw.startswith(b'{"version":2,'):
+                research_cloud.submit(destination,raw,learning=True)
+                return destination
         research_cloud.submit(destination, encode(rows))
         return destination
     target = destination / f"ezprop-contribution-{uuid4().hex}.json"
@@ -88,7 +94,7 @@ def _send_contribution(destination, rows):
     return target
 
 
-def save_contribution(platforms, *, projects=None, permission=False):
+def save_contribution(platforms, *, projects=None, permission=False, learning=False):
     """Place only explicitly authorized local public observations in an incoming folder."""
     if permission is not True or not enabled(projects):
         raise ValueError("Enable contributions and confirm permission first.")
@@ -99,6 +105,10 @@ def save_contribution(platforms, *, projects=None, permission=False):
     rows = read_bundle(encode([row for row in local_rows() if row[0] in selected]))
     if not rows:
         raise ValueError("No local observations for the selected platforms.")
+    if learning and isinstance(folder,str):
+        from social_suggestions import local_cache
+        from research_patterns import media_rows
+        return _send_contribution(folder,rows,posts=local_cache().get("posts",()),media=media_rows())
     return _send_contribution(folder, rows)
 
 
@@ -114,7 +124,7 @@ def auto_share_settings(projects=None):
     if not local_mode() or not enabled(projects) or (folder := contribution_folder()) is None:
         return {}
     value = read_json_local(_sharing_path(), 4096)
-    if not isinstance(value, dict) or set(value) != {"platforms", "destination", "since"}:
+    if not isinstance(value, dict) or set(value) not in ({"platforms","destination","since"},{"platforms","destination","since","learning"}) or type(value.get("learning",False)) is not bool:
         return {}
     platforms = value["platforms"]
     if (value["destination"] != str(folder) or type(value["since"]) is not int or value["since"] < 0
@@ -123,7 +133,7 @@ def auto_share_settings(projects=None):
     return value
 
 
-def configure_auto_share(platforms=(), *, projects=None, permission=False, destination=None, now=None):
+def configure_auto_share(platforms=(), *, projects=None, permission=False, destination=None, now=None, learning=False):
     from pipeline import write_json
     from workspace import local_mode
     path = _sharing_path()
@@ -140,8 +150,11 @@ def configure_auto_share(platforms=(), *, projects=None, permission=False, desti
             if (not local_mode() or not enabled(projects) or permission is not True
                     or folder is None or str(folder) != destination):
                 raise ValueError("Confirm permission for the currently configured submissions folder first.")
-            write_json(path, {"platforms": selected, "destination": str(folder),
-                              "since": int(time.time() if now is None else now)})
+            checked={"platforms": selected, "destination": str(folder),
+                     "since": int(time.time() if now is None else now)}
+            if learning is True:
+                checked["learning"]=True
+            write_json(path, checked)
     except Timeout as exc:
         raise OSError("Research sharing is busy; try again.") from exc
 
@@ -158,7 +171,8 @@ def submit_new_observations(items, now=None, *, projects=None):
             setting = auto_share_settings(projects)
             if not setting or timestamp < setting["since"]:
                 return 0
-            rows = merge_rows((r for item in items
+            source_items = tuple(items)
+            rows = merge_rows((r for item in source_items
                                if (r := public_row(item, day)) is not None and r[0] in setting["platforms"]
                                and item["observed_at"] == timestamp), now=timestamp)
             if not rows:
@@ -178,7 +192,11 @@ def submit_new_observations(items, now=None, *, projects=None):
                 folder = contribution_folder()
                 if folder is None or str(folder) != dest or not enabled(projects):
                     return 0
-                _send_contribution(folder, read_bundle(encode(pending), now=timestamp))
+                compact=read_bundle(encode(pending),now=timestamp)
+                if setting.get("learning") is True and isinstance(folder,str):
+                    _send_contribution(folder,compact,posts=source_items,now=timestamp)
+                else:
+                    _send_contribution(folder,compact)
                 db.executemany("INSERT INTO sent VALUES (?,?,?,?)", ((dest, *row[:2], day) for row in pending))
                 return len(pending)
     except Timeout as exc:

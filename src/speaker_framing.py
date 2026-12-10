@@ -77,6 +77,7 @@ class Face:
 class Framing:
     video_filter: str
     changes: tuple[float, ...] = ()
+    model_unavailable: bool = False
 
 
 def model_path(directory):
@@ -273,8 +274,13 @@ def plan_framing(run, source, start, end, words, models, size=(720, 1280)):
     # The streamed images carry the actual dimensions after rotation/SAR handling.
     import av
 
+    try:
+        model = model_path(models)
+    except requests.RequestException:
+        # A missing optional model must not stop local editing offline.
+        return Framing(full.video_filter, model_unavailable=True)
     options = mp.tasks.vision.FaceLandmarkerOptions(
-        base_options=mp.tasks.BaseOptions(model_asset_path=str(model_path(models))),
+        base_options=mp.tasks.BaseOptions(model_asset_path=str(model)),
         num_faces=2,
         min_face_detection_confidence=0.35,
         min_face_presence_confidence=0.40,

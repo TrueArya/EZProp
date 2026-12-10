@@ -1,11 +1,13 @@
 """Operator controls for the local and shared public research libraries."""
 from datetime import datetime, timezone
+import json
 import os
 import sqlite3
 import time
 from pathlib import Path
 
 import streamlit as st
+from readable_table import table
 
 from research_counts import approved_count, label_counts, study_counts
 
@@ -24,11 +26,13 @@ def library_panel(projects, open_settings):
     _research_progress()
     local_editing_findings()
     cloud_connection_panel()
+    from research_curator_panel import curator_review_panel
+    curator_review_panel()
     reading, contributing = read_shared_enabled(projects), enabled(projects)
     if not reading or not contributing:
         st.button("Open general settings", key="research-library-settings", on_click=open_settings)
     if not reading:
-        st.info("Reading shared research is off. Turn it on in Settings → General to use trusted bundles.")
+        st.info("Reading shared research is off. Turn it on in Settings Ã¢â€ â€™ General to use trusted bundles.")
     st.caption("Both summaries below are read-only. The full shared folder and incoming submissions stay private. "
                "Your projects, searches, reviews, and imported CSVs stay out.")
     with st.expander("How shared approval works"):
@@ -54,9 +58,12 @@ def library_panel(projects, open_settings):
         except (OSError, ValueError):
             pass
     b.metric("Total approved clips", total if total is not None else approved_count(shared))
-    st.caption("Shared metadata shows only the grand total; it does not include anyone’s results.")
+    st.caption("Approved aggregate patterns travel with the shared total. Individual results stay private.")
+    device_history_panel()
+    own_contribution_results()
+
     if local:
-        st.table([{"Your findings": label, "Count": n} for label, n in label_counts(local)])
+        table([{"Your findings": label, "Count": n} for label, n in label_counts(local)])
     if share_open:
         contribution_panel(projects)
     if hint := starter_hint(shared)[0]:
@@ -68,7 +75,7 @@ def library_panel(projects, open_settings):
                            index=0 if local else 1, key="research-reference")
         results=summary(local if reference=="Local archive" else shared)
         if results:
-            st.table(results)
+            table(results)
         else:
             st.info("No observations in this library yet.")
     else:
@@ -87,13 +94,25 @@ def cloud_connection_panel(location="discover"):
         return
     opened = f"cloudflare-open-{location}"
     automatic = cloud.operator_setup_available()
+    username_key = f"cloudflare-username-{location}"
+    from research_device import enabled as device_history_enabled
+    help_text = ("Pick a unique nickname for your linked research profile. Names ignore capitalization. "
+                 "The device key, not the nickname, protects your history." if device_history_enabled() else
+                 "Use a nickname to recognize this research connection on this PC. In local-only mode it is "
+                 "not sent to Cloudflare and does not grant access.")
+    username = st.text_input(
+        "Research username (optional)", value=cloud.connection_username(), max_chars=24, key=username_key,
+        help=help_text + " Avoid using your real name or email.",
+    )
     if st.button("Connect Cloudflare", key=f"cloudflare-connect-{location}", icon=":material/cloud:",
                  help="Verify your private research connection. Sharing stays opt-in."):
         if automatic:
             try:
-                cloud.connect_using_operator_setup()
+                cloud.connect_using_operator_setup(username=username)
                 st.success("Connected to the approved research total. Sharing stays opt-in.")
-            except (OSError, ValueError):
+            except ValueError as error:
+                st.error(str(error))
+            except OSError:
                 st.error("The saved setup could not connect. Check your internet or open manual setup.")
         else:
             st.session_state[opened] = True
@@ -116,19 +135,20 @@ def cloud_connection_panel(location="discover"):
         contributor = st.text_input("Contributor key (optional)", type="password", max_chars=64)
         if st.form_submit_button("Verify and connect"):
             try:
-                cloud.connect(url, reader, contributor)
+                cloud.connect(url, reader, contributor, username=username)
                 st.success("Connected to the approved research total.")
             except (OSError, ValueError) as error:
                 st.error(str(error))
     if cloud.origin() and st.button("Disconnect private research", key=f"disconnect-private-research-{location}"):
         try:
             cloud.disconnect()
+            st.session_state.pop(username_key, None)
             st.rerun()
         except OSError:
             st.error("Could not save the disconnected setting.")
 
 
-@st.fragment(run_every="60s")
+@st.fragment(run_every=15.0)
 def _research_progress():
     if not active():
         st.caption("Background public research is off on this install.")
@@ -138,16 +158,21 @@ def _research_progress():
     progress = report(state, now)
     st.caption("Research runs in the background every two hours while EZProp is open. It samples public stats "
                "and studies up to 20 reusable Wikimedia Commons clips per batch. The video and audio measurements stay on this PC.")
-    from clip_research import SLOT_SECONDS, WINDOW, coverage, quota_reset_state, request_quota_reset
+    from clip_research import SLOT_SECONDS, WINDOW, manual_allowance, quota_reset_state, request_quota_reset
+    import research_runs
     from social_suggestions import cache_path
 
     path = cache_path()
     requested, claimed = quota_reset_state(path)
-    since = requested if requested and now < requested + WINDOW else None
+    _,remaining,since = manual_allowance(path,state,now)
+    manual = research_runs.state(path)
+    busy = manual.get("status") in research_runs.LIVE
     meter, action = st.columns([3, 1], vertical_alignment="center")
-    meter.metric("Public clips sampled on this PC in the last 12 hours", progress["total"])
+    limitless = research_runs.limitless_active(manual)
+    meter.metric("Public clips sampled", research_runs.coverage_count(
+        progress["total"], progress["target"], manual, remaining=remaining))
     if action.button("Reset quota", key="research-reset-quota",
-                     disabled=bool(requested and now < requested + SLOT_SECONDS),
+                     disabled=busy or bool(requested and now < requested + SLOT_SECONDS),
                      help="Keep past findings and start a fresh allowance. Queues one extra batch. Available once every two hours."):
         try:
             request_quota_reset(path, now)
@@ -155,17 +180,45 @@ def _research_progress():
             st.error("Could not queue a reset. Try again shortly.")
         else:
             st.rerun()
-    if since:
-        used = sum(row["observed_at"] >= since for row in coverage(state, now))
-        st.caption(f"{used} / {progress['target']} used since reset. Earlier clips still count in the total above.")
-        if claimed < requested:
-            st.caption("Reset queued. The next batch starts as soon as the researcher is free.")
+    half, full, cancel = st.columns([2,2,1],vertical_alignment="center")
+    if half.button("Research Clips",key="research-half",disabled=busy or remaining<2,
+                   help="Start one batch of up to half the remaining allowance, rounded down."):
+        try:
+            if research_runs.request(path,"half",remaining,now):
+                st.rerun()
+        except OSError:
+            st.error("Could not queue the research batch. Try again.")
+    if full.button("Limitless research",key="research-limitless",disabled=busy,
+                   help="Bypass the local quota only. Source limits still apply. Runs in paced batches until stopped."):
+        try:
+            if research_runs.request(path,"limitless",remaining,now):
+                st.rerun()
+        except OSError:
+            st.error("Could not start limitless research. Try again.")
+    if busy and cancel.button("Stop",key="research-manual-stop",disabled=manual.get("status")=="stopping"):
+        try:
+            if research_runs.stop(path):
+                st.rerun()
+        except OSError:
+            st.error("Could not stop research. Try again.")
+    if busy or manual.get("status") in {"done","stopped","failed"}:
+        title="Limitless research" if manual["mode"]=="limitless" else "Half-quota research"
+        status={"waiting":"waiting for the next paced batch","done":"finished"}.get(manual["status"],manual["status"])
+        st.caption(f"{title}: {status} · {manual.get('added',0):,} new public clips saved.")
+    if limitless:
+        st.caption("Limitless is on. The local quota is paused for this run; source limits still apply.")
+    elif not remaining:
+        st.caption("Quota reached. Normal research is paused until there is room again.")
+    elif since:
+        st.caption("Counting from the last quota reset. Earlier findings are kept.")
     else:
-        st.caption(f"Normal research allowance: {progress['target']} clips per 12 hours.")
+        st.caption("Counting the last 12 hours.")
+    if not limitless and claimed < requested and now < requested + WINDOW:
+        st.caption("Reset queued. The next batch starts as soon as the researcher is free.")
     next_check = datetime.fromtimestamp(research_slot(now)[2], timezone.utc)
     st.caption(f"Next UTC batch: {next_check:%d %b, %H:%M} UTC. Counts depend on available clips.")
     if progress["platforms"]:
-        st.table([{"Platform": name, "Clips sampled": count}
+        table([{"Platform": name, "Clips sampled": count}
                   for name, count in sorted(progress["platforms"].items())])
 
 
@@ -179,7 +232,7 @@ def local_editing_findings():
     st.caption(f"Clips studied from video and audio on this PC: {len(rows)} (recent local history).")
     patterns = study_counts(rows)
     if patterns:
-        st.table([{"Your editing findings": label, "Count": n} for label, n in patterns])
+        table([{"Your editing findings": label, "Count": n} for label, n in patterns])
         st.caption("Observed editing choices, not proof of what held viewers.")
 
 
@@ -227,7 +280,7 @@ def published_benchmark():
     with st.expander("Published short-video benchmark", expanded=True):
         st.caption(f"{sum(row['clips'] for row in rows):,} clips from published samples. Reference only; "
                    "this does not affect ranking or count as live observations.")
-        st.table([{"Platform": row["platform"], "Clips": row["clips"],
+        table([{"Platform": row["platform"], "Clips": row["clips"],
                    "Median seconds": row["median_seconds"], "Median post-caption words": row["caption_words"],
                    "Median plays or views": row["median_plays"], "With hashtags": row["hashtags"]}
                   for row in rows])
@@ -291,7 +344,8 @@ def contribution_panel(projects):
 
     with st.expander("Share public clip information", expanded=True):
         st.caption("Only platform, a public clip fingerprint, dates, length band and view-count band are shared. "
-                   "No videos, transcripts, searches, reviews, or imports. Select platforms you have permission to share.")
+                   "With permission, eligible measurements add compact editing flags and a pseudonymous creator group. "
+                   "No footage, transcripts, raw creator names, searches or reviews are shared.")
         folder = contribution_folder()
         active = auto_share_settings(projects)
         shown = str(folder) if folder is not None else None
@@ -308,26 +362,84 @@ def contribution_panel(projects):
                                   on_change=reset_permission)
         rows = tuple(row for row in local_rows() if row[0] in selected)
         st.caption(f"{len(rows)} archived clips can be shared once. Auto-share sends only future observations.")
-        consent = st.checkbox("I have permission to share the selected public observations.",
+        consent = st.checkbox("I have permission to share the selected public observations and compact learning metadata.",
                               key="research-contribute-permission")
         st.download_button("Download contribution", data=encode(rows), file_name="ezprop-research-contribution.json",
                            mime="application/json", key="research-contribute-download",
                            disabled=not rows or not consent, on_click="ignore")
+        from research_patterns_panel import measure_examples
+        if isinstance(folder, str):
+            measure_examples()
         if folder is None:
             st.caption("Auto-share needs a configured private submissions folder. You can still download a bundle.")
             return
         if st.button("Send to shared submissions", key="research-contribute-send", disabled=not rows or not consent):
             try:
-                save_contribution(selected, projects=projects, permission=consent)
+                save_contribution(selected, projects=projects, permission=consent, learning=True)
                 st.success("Sent for curator review. The shared library was not changed.")
             except (OSError, ValueError) as error:
                 st.error(str(error) if isinstance(error, ValueError) else "Could not save the contribution.")
         if st.button("Enable auto-share" if not active else "Update auto-share platforms",
                      key="research-auto-share-confirm", disabled=not selected or not consent):
             try:
-                configure_auto_share(selected, projects=projects, permission=consent, destination=str(folder))
+                configure_auto_share(selected, projects=projects, permission=consent, destination=str(folder), learning=isinstance(folder,str))
             except (OSError, ValueError) as error:
                 st.error(str(error) if isinstance(error, ValueError) else "Could not save auto-share.")
             else:
                 st.toast("Auto-share is on for future observations only.")
                 st.rerun()
+
+
+def device_history_panel():
+    from research_device import enabled, history
+    import research_cloud as cloud
+    if not enabled() or not cloud.connection_username() or not cloud.origin():
+        return
+    with st.expander("My Research Data"):
+        st.caption(f"Research profile: {cloud.connection_username()}. Only this Windows profile can open its linked history.")
+        if not st.button("Load my research data", key="device-research-history"):
+            return
+        try:
+            rows, more = history(cloud.origin())
+        except (OSError, ValueError):
+            st.warning("Device history is not available. Your individual receipts are separate.")
+            return
+        if not rows:
+            st.caption("No new submissions linked to this device.")
+            return
+        from research_receipts import format_time
+        table([{"Received":format_time(row["received"]), "Status":row["status"].title(),
+                "Clips":sum(count for _,count in row["platforms"])} for row in rows])
+        if more:
+            st.caption("Only the first page of linked submissions is shown.")
+        st.download_button("Download my research summaries", json.dumps(rows, indent=2),
+                           "my-research.json", "application/json")
+
+
+def own_contribution_results():
+    from workspace import local_mode
+    from research_receipts import root, results, format_time
+    from research_patterns import SPECS
+    if os.name!="nt" or not local_mode() or not root().is_dir():
+        return
+    with st.expander("Your contribution results"):
+        st.caption("Only this installation can open its receipts. Shared learning never displays individual submissions.")
+        refresh=st.button("Check my contribution results", key="research-my-receipts")
+        try:
+            reports,failed=results(refresh)
+        except (OSError,ValueError):
+            st.warning("Could not open saved contribution results.")
+            return
+        if failed:
+            st.caption("Some receipts are not available yet. Cached results are still shown.")
+        if not reports:
+            st.caption("No returned results yet.")
+        for item in reports:
+            platforms=", ".join(f"{n:,} {p}" for p,n in item["platforms"])
+            st.write(f"**{item['status'].title()}** · {format_time(item['received'])}")
+            st.caption(platforms)
+            if item["accepted"] is not None:
+                st.caption(f"{item['accepted']:,} accepted · {item['added']:,} new to shared research")
+            for (label,_),(yes,total) in zip(SPECS.values(),item["traits"]):
+                if total:
+                    st.caption(f"{label}: {yes:,} of {total:,} measured clips in this submission")

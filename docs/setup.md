@@ -26,6 +26,10 @@ If the browser doesn't open, copy the address shown by the launcher. Closing a b
 - **Git checkout:** Finish your jobs, close EZProp, and run `git pull` from the project folder.
 - Back up and keep `data/`, `.env`, and `.streamlit/secrets.toml`. A fresh copy can reuse prepared tools from `%LOCALAPPDATA%\EZProp-Toolkits`, but doesn't automatically bring over your local projects.
 
+If Auto speaker tracking cannot download its face model, regular clips use **Fit full source**. This preserves the full picture but does not identify speaker changes.
+
+Source changes on GitHub main are not signed updater packages. If you use the ZIP, get the new source files from GitHub and follow the backup guidance above.
+
 ## If setup fails
 
 If a download fails, rerun Start. If the prepared speech model fails checksum verification, close EZProp, rename the `whisper-base-v1` folder inside `%LOCALAPPDATA%\EZProp-Toolkits\models` to keep it as a backup, then rerun Start. Never disable Windows security to run a dependency.
@@ -97,7 +101,7 @@ crawl or an account connection. Leave counts blank when the platform does not pr
 Go to **Settings > Connect Cloudflare**. The same button is in **Discover > Research Library**.
 Enter the Worker URL and reader key from your operator. A contributor key is
 optional; sending stays off unless you opt in. Your findings stay on this
-device. Connected devices see only **Total approved clips**. No media, transcripts,
+device. Connected devices see **Total approved clips** and approved aggregate comparison counts. No media, transcripts,
 or research results belong in GitHub.
 
 
@@ -110,3 +114,9 @@ This is not a signed release; the updater will not install it automatically.
 
 
 On a device already set up by the research operator, **Connect Cloudflare** checks the connection in one click without asking for a key. Choose **Manual setup** on a new device. Neither action enables uploads.
+
+## NVIDIA speaker colors
+
+The verified NeMo Speech 26.10 Linux image runs locally using Ubuntu WSL 2, Docker Engine, and NVIDIA Container Toolkit on configured installs. This image needs NVIDIA driver libraries even when inference uses CPU. The launcher does not automatically install these tools or download a container. No network or ports are used during inference.
+
+In Settings > General, click **Check GPU compatibility** to enable the GPU mode option only after an actual local test. If the GPU cannot run the model, use CPU mode. This image targets compute capability 8.0 or newer; hardware support alone does not guarantee a pass. Standard captions still work without this runtime.

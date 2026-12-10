@@ -166,18 +166,26 @@ def research_cycle(path, stop, now, collect=scrape_public_shorts):
 
 
 def research_worker(stop):
-    from clip_research import (RESET_POLL_SECONDS, SLOT_SECONDS, active_quota_reset, claim_quota_reset,
-                               quota_cycle, research_slot)
+    from clip_research import (RESET_POLL_SECONDS, SLOT_SECONDS, claim_quota_reset,
+                               manual_allowance, quota_cycle, research_slot)
     from pipeline import write_json
     from research_library import archive_posts, enabled
     from clip_study import watch_research_batch
+    import research_runs
 
     path = cache_path()
     try:
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         with FileLock(str(path.with_suffix(".lock"))).acquire(timeout=0):
+            research_runs.recover(path)
             while not stop.is_set():
                 now = int(time.time())
+                if active() and (manual := research_runs.claim(path,now)):
+                    try:
+                        research_runs.run_batch(path,stop,manual,now)
+                    except Exception:
+                        logging.exception("Manual public clip research failed")
+                    continue
                 slot, budget, next_check = research_slot(now)
                 state = read_cache(path)
                 if enabled() and not path.with_name("public-research.sqlite3").exists():
@@ -194,19 +202,22 @@ def research_worker(stop):
                         if due:
                             write_json(path, {**state, "quota_version": 2, "checked": now})
                         options = {}
-                        if (since := active_quota_reset(path, now)) is not None:
+                        _, remaining, since = manual_allowance(path, state, now)
+                        if since is not None:
                             options["reset_at"] = since
                         if reset and not due:
                             options["extra"] = True
-                        quota_cycle(path, stop, now, batch_limit=budget, **options)
+                        if remaining:
+                            quota_cycle(path, stop, now, batch_limit=budget, **options)
                     except Exception:
                         logging.exception("Public clip research could not refresh")
-                    if not stop.is_set() and active():
+                    if not stop.is_set() and active() and manual_allowance(path, read_cache(path), now)[1]:
                         try:
                             watch_research_batch(stop, slot)
                         except (OSError, ValueError, sqlite3.Error):
                             logging.warning("Background clip study could not refresh.")
                 stop.wait(max(1, min(RESET_POLL_SECONDS, next_check - time.time())))
+            research_runs.stop(path)
     except Timeout:
         return
     except OSError:

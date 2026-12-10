@@ -1,3 +1,15 @@
+P002 | MAIN SOURCE UPDATE
+
+- Discover adds the Library of Congress Folklife feed and eight browse-only archives. Search and publisher controls are separate by tab.
+- Create Video adds scene navigation, a fallback timeline when drag-and-drop is unavailable, and recovery for damaged previews. Credits now correctly cover audio on extra tracks. Trim and duration controls are visible on the scene card, and Auto-preview refreshes after edits. Turn it off to render manually. Downloads still require a current render.
+- Submitting the same video link with the same settings reuses its queued or running job. Invalid uploads fail cleanly; temporary storage errors can be retried. Link downloads are capped at 1 GiB.
+- Speaker detection can run on CPU when the separate NVIDIA tooling is installed. GPU mode checks compatibility; standard captions remain available. If the face model cannot download, regular auto-framed clips keep the full source in view.
+- Research adds half-quota and Limitless modes, keeps sharing opt-in, and can learn from approved aggregate comparisons. Device-linked history and automatic approval are not enabled by default.
+- Optional Buffer sign-in supports a registered HTTPS callback. Downloads do not include a configured Buffer account, client settings, or API key.
+
+Verification: 359 app tests passed against the staged code on Windows. An earlier snapshot passed 355 tests in both Standard and Deep runs.
+No separate release or signed updater package accompanies this source update.
+
 EZPROP | PATCH NOTES
 
 CHANGES PUBLISHED ON GITHUB MAIN

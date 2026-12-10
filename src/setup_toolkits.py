@@ -171,7 +171,7 @@ def main():
     import struct
 
     if "--extras" in sys.argv[1:]:
-        print("EZProp setup does not install optional toolkits. Run Start EzProp.cmd for core setup.")
+        print("This beta does not offer optional toolkit setup. Run Start EzProp.cmd for core setup.")
         return 2
     if sys.platform != "win32" or sys.version_info[:2] != (3, 12) or struct.calcsize("P") != 8:
         raise RuntimeError("One-time setup requires 64-bit Python 3.12 on Windows.")
